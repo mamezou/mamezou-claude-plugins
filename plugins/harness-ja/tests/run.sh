@@ -1524,6 +1524,12 @@ else
   check "RELAY プロジェクトの hook の中継 (tests/project-hooks-relay.test.sh)" 0 1
 fi
 
+if bash "$SCRIPT_DIR/report-check.test.sh" >/dev/null 2>&1; then
+  check "REPORT 報告の投稿の検査 (tests/report-check.test.sh)" 0 0
+else
+  check "REPORT 報告の投稿の検査 (tests/report-check.test.sh)" 0 1
+fi
+
 echo
 echo "PASS ${pass} / FAIL ${fail}"
 if [[ "$fail" -ne 0 ]]; then
