@@ -83,6 +83,8 @@
 | `tool-result-check.sh` | PostToolUse(MCP のツール) | 止めない。ツールの結果に成立の印が無いとき、作成・更新が成立していないことを Claude へ知らせる | なし |
 | `send-gate.sh` | PreToolUse(MCP のツール) | チャットの送信・予約送信、メールの送信・返信・転送のツールを呼び出した。`sendGate.mode` が `"allow"` のプロジェクトでは止めない。設定に `sendGate` を書いていないプロジェクトでは止める | なし(送ってよいプロジェクトは、設定の `sendGate.mode` を `"allow"` にする) |
 | `no-inline-powershell.sh` | Stop | 5行以上の PowerShell をファイル化せずにコードブロックで提示(既定は無効)。`pasteRun` を有効にすると、貼り付けて実行する形に合わないスクリプトと、`-File` での実行を書いた文書・応答も止める | なし |
+| `report-check.sh` | PreToolUse(MCP のツール) | 依頼者への報告の投稿(既定はプロジェクトのスレッドの post_message・edit_message)に、完了と問いの混在、見る場所にしてはいけない資料のリンク、doc-review を通したという確認の経緯、上限の字数を超える問いがある(既定は無効。`reportCheck.enabled` を `true` にしたプロジェクトでだけ動く) | なし |
+| `report-judge.py` | PreToolUse(MCP のツール) | 同じ投稿の文の組み立てを別の Claude(`claude -p`)が判定し、読み手が意味を取れない句がある。同じ本文の出し直しと、判定の失敗・時間切れは通す(既定は無効。`reportCheck.judge.enabled` も `true` にしたときだけ動く) | 同じ本文の出し直し |
 | `project-hooks-relay.sh` | PreToolUse・PostToolUse・UserPromptSubmit・Stop(すべてのツール) | 止める条件は持たない。クラウドのセッション(`CLAUDE_CODE_REMOTE` あり)に限り、cwd とその1つ下の階層にあるプロジェクトの `.claude/settings.json` の hook を、呼ばれた時点で流す。中継した hook の終了コード2はそのまま返す。`projectHooksRelay.enabled` が `true` のときだけ動く(既定は無効) | なし |
 
 0.5.1 から、サブエージェントの中で発火した `cloud-change-check.sh` と `require-reading.sh` は、
@@ -91,8 +93,8 @@
 記録が見つからないときは、本体の記録で探します。承認の文字列、バイパスの文字列、外部へ書き込むツールの
 前の読み取り(`requireReading.toolRules[]`)は、今までどおり本体の記録で探します。
 
-設定ファイルが見つからない場合、10本とも何もしません。設定ファイルはあるが JSON として
-読めない場合、PreToolUse の6本は「設定ファイルが読めません: <パス>」を出してツールを止めます。
+設定ファイルが見つからない場合、12本とも何もしません。設定ファイルはあるが JSON として
+読めない場合、PreToolUse の7本(`report-judge.py` を除く)は「設定ファイルが読めません: <パス>」を出してツールを止めます。
 Stop の2本と PostToolUse の1本は同じ文を出しますが、応答とツールは止めません。
 
 ## 話し言葉の語・日付・Bash での書き換えの検査(0.8.0)
@@ -232,6 +234,32 @@ docs-tools の draft-precheck の決まり「本文に確認日・作業経緯�
 プロジェクトには、設定ファイルを置いてください。0.5.1 までの設定ファイル(`sendGate` が無い)
 を使っているプロジェクトは、0.6.0 から送信のツールが止まります。送ってよいプロジェクトは
 `"sendGate": { "mode": "allow" }` を足してください。
+
+## 依頼者への報告の投稿の検査(0.9.0)
+
+Claude のプロジェクトのスレッドなどで、依頼者に見せる報告の投稿を、投稿の前に検査します。文面の決まりを
+rules に書いても読み飛ばされるため、機械で止めます。既定は無効です。
+
+```json
+"reportCheck": {
+  "enabled": true,
+  "tools": "__(post_message|edit_message)$",
+  "maxQuestionChars": 600,
+  "blockedLinkPatterns": ["docs/drafts/analysis/"],
+  "judge": { "enabled": true, "model": "sonnet", "timeoutSec": 30, "minChars": 100 }
+}
+```
+
+| 検査 | 止める条件 | 止めないもの |
+|---|---|---|
+| 完了と問いの混在(`checks.mixed`) | 「修正しました」「push しました」などの完了の語と、「〜してよいでしょうか」などの問いの語が1通にある | 「」の中の引用、完了だけの報告、レビューの依頼(「お願いいたします」) |
+| 見る場所(`checks.blockedLinks`) | リンク先が `blockedLinkPatterns[]` に一致する | パスを含むだけの文(リンクでないもの) |
+| 確認の経緯(`checks.reviewNarrative`) | 「doc-review(か第三者)の…を通しました」「…を反映した」の文 | 「doc-review は実行していません」のような事実の文 |
+| 問いの長さ(`checks.questionLength`) | 問いの語がある投稿が、URL を除いて `maxQuestionChars` 字を超える | 引用の行(`>`)かコードの区画で全文を載せる投稿 |
+| 文の組み立て(`judge`) | 別の Claude が、主語と述語の不対応、名詞の位置に動作の語を置いた句、何を指すか書かれていない「〜形」、目的語の欠けた文を挙げた | 100 字未満の投稿、同じ本文の出し直し、判定の失敗・時間切れ |
+
+文の組み立ての判定は、1回に数秒から10秒ほど掛かり、全ての崩れを見つけるわけではありません。判定は
+`judge.logPath`(既定は `.claude/harness-report-judge.log`)に1行ずつ残ります。
 
 ## 応答の文体検査
 
@@ -499,7 +527,7 @@ Skill は集計を読み、`harness.json`・hook・規則の変更前後を【�
 bash tests/run.sh
 ```
 
-hook 10本に合成の会話履歴 JSONL と入力 JSON を与え、差し戻し(終了コード2)と通過
+hook 12本に合成の会話履歴 JSONL と入力 JSON を与え、差し戻し(終了コード2)と通過
 (終了コード0)、承認の文字列、バイパスの文字列、設定なし、設定の壊れ、差し戻し回数の
 上限、検知ログの UTF-8 を確認します。hook や辞書を変えたら実行してください。
 
