@@ -60,6 +60,18 @@ codex exec -s read-only -o "$work/review-codex.md" "$(cat "$work/prompt.txt")" <
 - `-o` で、最後の応答だけをファイルに保存する。モデルの名前は、実行の記録の `model:` の行にある
 - git のリポジトリの外のフォルダーを読ませるときは、`--skip-git-repo-check` と `-C <フォルダー>` を足す
 
+Antigravity CLI (Gemini)
+
+```bash
+cd "$work" && agy -p "$(cat "$work/prompt.txt"; printf '\n\n--- 資料 ---\n'; cat -n <資料のパス>)" --sandbox --settings '{"toolPermission":"strict"}' --model gemini-4-carbon-high --output-format json --print-timeout 10m < /dev/null > "$work/review-gemini.json" 2> "$work/review-gemini.log"
+```
+
+- 資料の本文を指示文に入れて渡し、`toolPermission` を `strict` にして道具を使わせない。依頼文の「読むのは、対象と母集団の正本だけ」の正本も、同じように本文を足して渡す
+- 標準入力のパイプでは資料が届かない。`--mode plan` は講評ではなく計画書で止まる。`--mode` を付けずにファイルを読ませると auto モードで動くため使わない
+- 指示文は 120000 バイト以下にする (1つの引数の上限)
+- 講評は JSON の `response` にある。モデル名は JSON に無く、agy のログの `Resolving model` の行で確かめる
+- 手順の詳細は `docs-tools:gemini-review` の SKILL.md
+
 Devin CLI
 
 ```bash

@@ -1,6 +1,6 @@
 # docs-tools
 
-日本語で文書を作る作業を分担するためのエージェント 2 本と Skill 8 本。
+日本語で文書を作る作業を分担するためのエージェント 2 本と Skill 9 本。
 調査とレビューを読み取り専用のサブエージェントへ渡し、本体は判断と統合に専念する。送付文面は
 型どおりに作り、送る前に grep、`docs-tools:doc-review` による主語と述語の確認、
 `docs-tools:doc-review` に読者として読ませる通し読みの3つを組み合わせて検査する。
@@ -35,7 +35,7 @@ Skill は `/docs-tools:send-draft` のように名前空間つきで呼ぶ。エ
 | `skills/doc-structure/assets/outline-*.md` | 種類ごとの骨子の型 4 本と、スライドの全体図とページの表の型 `outline-slides.md` |
 | `skills/doc-structure/references/*-checklist.md` | 種類ごとのチェックリスト 4 本と、種類のチェックリストと一緒に使うスライドのチェックリスト `slides-checklist.md`。【骨子】の印の項目は本文を書く前に、ほかの項目は本文を書いた後に確認する |
 | `skills/doc-structure/references/principles.md` | 12 の観点の詳細、スライドに足す決まり、出典 |
-| `skills/doc-structure/references/cross-review.md` | 仕上げに、別のモデルで動く CLI (Codex CLI、Devin CLI) へ構成のレビューを頼む手順。送ってよい資料の確認、依頼文、実行、変更が無いことの確認、指摘の扱い、失敗したとき。Devin CLI の手順は、最後まで通った実績がまだ無い |
+| `skills/doc-structure/references/cross-review.md` | 仕上げに、別のモデルで動く CLI (Codex CLI、Antigravity CLI、Devin CLI) へ構成のレビューを頼む手順。送ってよい資料の確認、依頼文、実行、変更が無いことの確認、指摘の扱い、失敗したとき。Devin CLI の手順は、最後まで通った実績がまだ無い |
 | `skills/doc-structure/samples/decision-*.md` | 判断を求める資料の、直す前と直した後の見本。架空の題材 |
 | `skills/doc-structure/scripts/outline-check.py` | 書いた後の機械の検査。`outline-check.py <資料> --type <decision、record、runbook、explanation>` で単体でも実行できる。骨組み、冒頭の一覧と章の対応、見出し、章ごとの字数と表、同じ数値の重なり、手順書の要素を見る。止めない (終了コードは常に 0)。当たりは 1 件ずつ現物で判定する |
 | `skills/draft-precheck/SKILL.md` | 送付前チェック。同梱スクリプトの grep(内部パス、組版記号、外部 AI 言及、指示語、括弧注記、同じ括弧の繰り返し、1 文 60 字、読点が 2 つ以上の文、予告の文、同じ形の文の連続、物や事柄を主語にしがちな文末、バイト数)、`docs-tools:doc-review` による主語と述語の確認と読者としての通し読み、依頼者の指示との照合 (足した内容・消した内容・断定の強さの変更)、元の資料との照らし合わせ (事実を述べる送付文面では設計メモの「使う事実」の出典を元の資料にする)、コードブロックの各行の出どころ、長文資料の構造 (節・表のセル・背景・図・手順の要素)、直す手順と自然な文の見本 |
@@ -47,11 +47,13 @@ Skill は `/docs-tools:send-draft` のように名前空間つきで呼ぶ。エ
 | `tests/run.sh` | 同梱スクリプトの検査。`tests/fixtures/` の文書を `precheck.sh` に通し、同じ括弧の繰り返しと読点の検知の出力を期待値と比べる。`skills/doc-structure/samples/` の見本を `outline-check.py` に通し、当たりの件数を期待値と比べる。`tests/fixtures/transcripts/` の会話の記録で、`session-recall.sh` (ほかの案件の記録を読まないこと、配列形式のツールの結果、別ファイルに保存された結果、秘匿値の伏せ字) と `code-origin.sh` (出どころの区分、どこにも出ていない行) の出力を期待値と比べる。リポジトリの直下から `bash plugins/docs-tools/tests/run.sh` で実行する |
 | `skills/work-log/SKILL.md` | 当日の作業ログ `work-log-YYYYMMDD.md` の作成・追記。書式と定型の記録 (判断や文面の根拠になった実行の、実行した人・日時・場所・対象と範囲・原文・結果の要点・元の結果を含む) |
 | `skills/codex-review/SKILL.md` | 成果物のクロスレビューを Codex CLI へ依頼する手順。ハングを避ける実行形 |
+| `skills/gemini-review/SKILL.md` | 成果物のクロスレビューを Antigravity CLI (agy、Gemini) へ依頼する手順。資料の本文を指示文に入れ、道具を使わせずに講評を受け取る実行形 |
 | `skills/plan-visual-page/SKILL.md` | 計画書・手順書・方針の説明を、読み手がファイルを開かずに判断できる図のページ (claude.ai の Artifact) にする手順。共有用の PDF と投稿の本文をページに置く欄も作る |
 | `skills/plan-visual-page/reference/*` | 例のページ (`example.html`)、保存とコピーの欄の部品 (`share-box.html`)、PDF の書き出し (`export_pdf.py`) |
 
 `skills/codex-review` は Codex CLI (`codex`) を別途インストールした環境で使う。対象ファイルの内容を
 OpenAI のサービスへ送るため、利用者が明示して呼んだときだけ使い、機密を含む成果物には使わない。
+`skills/gemini-review` も同じ扱いで、Antigravity CLI (`agy`) を別途インストールしてログインした環境で使う。
 `skills/doc-structure` の仕上げのレビューも、資料を外部のサービスへ送る。顧客の資料、未公開の設計の情報、秘密の値、
 個人の情報を含む資料は、外部の CLI に送ってよいと依頼者が決めているときだけ送る。CLI が無い環境では、レビューを行わずに進める。
 `skills/plan-visual-page` は、claude.ai の Artifact ツールが使える Claude Code で使う。共有用の PDF を書き出すときは、
