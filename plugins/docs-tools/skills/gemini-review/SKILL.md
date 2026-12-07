@@ -3,7 +3,7 @@ name: gemini-review
 description: 成果物のクロスレビューを Antigravity CLI (agy、Google の Gemini) に依頼する。codex-review と並ぶ別の会社のモデルの目として、構成図・試算・資料・文面の検証に使う。ユーザー運用の判断で呼び出し、Claude 側からの自発提案・義務化はしない。
 disable-model-invocation: true
 argument-hint: <対象ファイルパス> <レビュー観点>
-allowed-tools: Bash(agy -p:*) Bash(agy --version) Bash(agy models)
+allowed-tools: Bash(agy -p:*) Bash(agy --version) Bash(agy models) Bash(mktemp:*) Bash(wc:*) Bash(cat:*) Bash(sha256sum:*) Bash(python3 -c:*)
 ---
 
 # Gemini (Antigravity CLI) レビュー
@@ -52,7 +52,7 @@ wc -c "$work/prompt.txt"   # 120000 バイトを超えたら資料を分けて�
 cd "$work" && agy -p "$(cat "$work/prompt.txt")" \
   --sandbox --settings '{"toolPermission":"strict"}' \
   --model gemini-4-carbon-high --output-format json --print-timeout 10m \
-  < /dev/null > "$work/out.json" 2> "$work/err.log"
+  < /dev/null > "$work/out.json" 2> "$work/err.log"; echo "exit=$?"
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("status")); print(d.get("response",""))' "$work/out.json" > "$work/review-gemini.md"
 cat "$work/review-gemini.md"
 ```
@@ -60,6 +60,8 @@ cat "$work/review-gemini.md"
 ## 注意点
 
 - `< /dev/null` を付ける
+- 終了コードが 0 で、1行目の `status` が `SUCCESS` のときだけ講評を読む。それ以外は `err.log` を読む。フォルダーはレビューごとに新しく作るため、前回の結果を読み違えない
+- 時間の目安は、Gemini 4 Carbon (High) で 50 行ほどの資料に約 3 分
 - 1つの引数の上限 (Linux で約 128KB) があるため、指示文は 120000 バイト以下にする。超えるときは
   資料を分けて複数回にする
 - 行番号を付けて渡す (`cat -n`)。指摘の場所を元のファイルで確かめるため
