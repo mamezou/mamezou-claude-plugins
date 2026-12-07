@@ -1,7 +1,6 @@
 ---
 name: gemini-review
-description: 成果物のクロスレビューを Antigravity CLI (agy、Google の Gemini) に依頼する。codex-review と並ぶ別の会社のモデルの目として、構成図・試算・資料・文面の検証に使う。ユーザー運用の判断で呼び出し、Claude 側からの自発提案・義務化はしない。
-disable-model-invocation: true
+description: 成果物のクロスレビューを Antigravity CLI (agy、Google の Gemini) に依頼する。codex-review と並ぶ別の会社のモデルの目として、構成図・試算・資料・文面の検証に使う。依頼者が「Gemini に見せて」「クロスレビューして」と頼んだときだけ使い、Claude 側からの自発提案・義務化はしない。
 argument-hint: <対象ファイルパス> <レビュー観点>
 allowed-tools: Bash(agy -p:*) Bash(agy --version) Bash(agy models) Bash(mktemp:*) Bash(wc:*) Bash(cat:*) Bash(sha256sum:*) Bash(python3 -c:*)
 ---
@@ -12,6 +11,14 @@ allowed-tools: Bash(agy -p:*) Bash(agy --version) Bash(agy models) Bash(mktemp:*
 
 - `$0`: レビュー対象ファイルのパス。複数のファイルを読ませるときは、下の `for f in` にパスを並べる
 - `$1`: レビュー観点 (例: 「コスト試算の妥当性」「先方提出資料としての敬称・造語チェック」)
+
+## 動かす場所
+
+- agy は、依頼者がインストールしてログインしたマシンでだけ動く。`agy --version` が通らない環境では実行しない
+- クラウドのセッション (agy の無い環境) からは、依頼者のマシンのセッション (Remote Control) に、
+  この Skill の手順での実行を頼む。結果は講評のファイルの中身で受け取る
+- ログインはマシンのユーザーごとのため、同じマシンならどのフォルダー・どの案件からでも動く。
+  作業用のフォルダーは毎回 `/tmp` に作る
 
 ## 送ってよい資料か
 
