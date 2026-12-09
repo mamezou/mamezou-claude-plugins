@@ -126,13 +126,15 @@
   },
   "decisionGate": {
     "enabled": false,
-    "draftTools": "Gmail__(create_draft|update_draft)$",
+    "draftTools": "(?i)gmail__(create_draft|update_draft)$",
     "draftFields": ["to", "cc", "bcc", "subject", "body", "htmlBody"],
     "choiceTools": "__close_decision$",
     "model": "sonnet",
     "timeoutSec": 60,
     "maxMessages": 40,
     "maxDraftChars": 30000,
-    "onJudgeError": "block"
+    "maxTalkChars": 60000,
+    "onJudgeError": "block",
+    "logPath": ".claude/harness-decision-gate.log"
   }
 }
