@@ -11,7 +11,8 @@
 2. `.claude/` 配下(設定・hook・rules・skills)の書き換えの停止。利用者の承認の文字列が必要
 3. 応答の文体検査。既定は4種類のみで、設定で増やせる
 
-送付文面の検査、必読資料の先読みの強制、ツールの結果の検査、インライン PowerShell の検査(任意)も行います。
+送付文面の検査、必読資料の先読みの強制、ツールの結果の検査、インライン PowerShell の検査(任意)、
+依頼者が中身を決めていない下書きの停止(任意)も行います。
 条件は「hook の一覧」を参照してください。
 
 `.claude/harness.json` が無い間、hook は何もしません。まず `/harness-ja:harness-init` を
@@ -85,6 +86,7 @@
 | `no-inline-powershell.sh` | Stop | 5行以上の PowerShell をファイル化せずにコードブロックで提示(既定は無効)。`pasteRun` を有効にすると、貼り付けて実行する形に合わないスクリプトと、`-File` での実行を書いた文書・応答も止める | なし |
 | `report-check.sh` | PreToolUse(MCP のツール) | 依頼者への報告の投稿(既定はプロジェクトのスレッドの post_message・edit_message)に、完了と問いの混在、見る場所にしてはいけない資料のリンク、doc-review を通したという確認の経緯、上限の字数を超える問いがある(既定は無効。`reportCheck.enabled` を `true` にしたプロジェクトでだけ動く) | なし |
 | `report-judge.py` | PreToolUse(MCP のツール) | 同じ投稿の文の組み立てを別の Claude(`claude -p`)が判定し、読み手が意味を取れない句がある。同じ本文の出し直しと、判定の失敗・時間切れは通す(既定は無効。`reportCheck.judge.enabled` も `true` にしたときだけ動く) | 同じ本文の出し直し |
+| `decision-gate.py` | PreToolUse(MCP のツール) | 下書きを作る・書き換えるツールと、依頼者あてのカードを選択肢つきで代わりに閉じるツールを呼んだとき、文面や選択が相手に伝える答えの中身(受ける・断る、日時、金額、担当、段取り)を、依頼者本人の発言が決めていないと、別の Claude(`claude -p`)が判定した。判定の失敗・時間切れも止める(既定は無効。`decisionGate.enabled` を `true` にしたプロジェクトでだけ動く) | `[hook-bypass: decision-gate]` |
 | `project-hooks-relay.sh` | PreToolUse・PostToolUse・UserPromptSubmit・Stop(すべてのツール) | 止める条件は持たない。クラウドのセッション(`CLAUDE_CODE_REMOTE` あり)に限り、cwd とその1つ下の階層にあるプロジェクトの `.claude/settings.json` の hook を、呼ばれた時点で流す。中継した hook の終了コード2はそのまま返す。`projectHooksRelay.enabled` が `true` のときだけ動く(既定は無効) | なし |
 
 0.5.1 から、サブエージェントの中で発火した `cloud-change-check.sh` と `require-reading.sh` は、
@@ -93,8 +95,8 @@
 記録が見つからないときは、本体の記録で探します。承認の文字列、バイパスの文字列、外部へ書き込むツールの
 前の読み取り(`requireReading.toolRules[]`)は、今までどおり本体の記録で探します。
 
-設定ファイルが見つからない場合、12本とも何もしません。設定ファイルはあるが JSON として
-読めない場合、PreToolUse の7本(`report-judge.py` を除く)は「設定ファイルが読めません: <パス>」を出してツールを止めます。
+設定ファイルが見つからない場合、13本とも何もしません。設定ファイルはあるが JSON として
+読めない場合、PreToolUse の7本(`report-judge.py` と `decision-gate.py` を除く)は「設定ファイルが読めません: <パス>」を出してツールを止めます。
 Stop の2本と PostToolUse の1本は同じ文を出しますが、応答とツールは止めません。
 
 ## 話し言葉の語・日付・Bash での書き換えの検査(0.8.0)
@@ -261,6 +263,46 @@ rules に書いても読み飛ばされるため、機械で止めます。既�
 文の組み立ての判定は、1回に数秒から10秒ほど掛かり、全ての崩れを見つけるわけではありません。判定は
 `judge.logPath`(既定は `.claude/harness-report-judge.log`)に1行ずつ残ります。
 
+## 依頼者が中身を決めていない下書きと選択の停止(0.10.0)
+
+「文面は依頼者が中身を決めてから作る」という決まりは、作業者が読まなければ効かず、取りまとめ役のセッションが
+スレッドに渡す指示(「返事が要るものは下書きを作る」)で上書きされることがあります。この hook は、作業者が
+下書きのツールを呼んだ時点で動くので、決まりを読んだかどうかに左右されません。既定は無効です。
+
+```json
+"decisionGate": {
+  "enabled": true,
+  "draftTools": "Gmail__(create_draft|update_draft)$",
+  "choiceTools": "__close_decision$",
+  "model": "sonnet",
+  "timeoutSec": 60,
+  "onJudgeError": "block"
+}
+```
+
+止める基準は1つです。文面(または選択)が相手に伝える答えの中身を、依頼者本人の発言が決めているか。
+答えの中身は、受ける・断る、日時、金額、誰がやるか、段取りです。あいさつ、言い回し、返信の宛先は見ません。
+
+| 手順 | 内容 |
+|---|---|
+| 1. 対象 | `draftTools` に一致するツール(下書きを作る・書き換える)と、`choiceTools` に一致し `chose` のある呼び出し(依頼者あてのカードを、選択肢を選んだ形で代わりに閉じる)。取り下げ(`chose` なし)は対象にしない |
+| 2. 依頼者の発言を集める | 会話の記録から、依頼者が直接書いた入力(`origin.kind` が `human` の行。`<message from="human" trust="principal">` の包みがあればその中身)と、取りまとめ役のセッションが転送したときにサーバーが写した依頼者の発言(`hearthRelayRows` の `author_kind` が `owner` の行)だけを集める。取りまとめ役のメモ、ほかのセッションの文、hook の文は集めない |
+| 3. 判定 | 別の Claude(`claude -p`)に、依頼者の発言、作業者が依頼者に出した報告(`post_message` の本文。依頼者の「それで」がどの案への返事かを読むため)、作ろうとしている文面を渡す。短い一言からの読み取り、作業の依頼(「メールを見て」)、依頼者が同意していない案は、決めたものとして扱わない |
+| 4. 止めたとき | 決まっていない点の一覧を作業者に返す。作業者は下書きを作らず、事実と、おすすめの答え1つを文面の案つきで報告する。依頼者が同意した後の呼び直しは通る |
+
+判定を実行できなかったとき(呼び出しの失敗、時間切れ、読み取りの失敗)は止めます。下書きは急がないため、
+通す側ではなく止める側に倒しています。通したいプロジェクトは `onJudgeError` を `"pass"` にします。
+判定は `decisionGate.logPath`(既定は `.claude/harness-decision-gate.log`)に1行ずつ残ります。
+
+限界は次のとおりです。
+
+- 判定は1回に10秒から20秒ほど掛かります。同じ場面でも、判定が分かれることがあります。依頼者が方針だけを
+  言い、細部(断る日の理由の書き方など)を言っていない文面は、止まることがあります。そのときは、作業者が
+  文面の案を見せ、依頼者の同意を1回もらうと通ります。
+- ブラウザの操作など、`draftTools` に書いていない経路の下書きは見ません。
+- 取りまとめ役のセッションのように、設定ファイルの無い場所で動くセッションでは動きません。
+- 人に届く送信のツールは、この hook ではなく `send-gate.sh` が止めます。
+
 ## 応答の文体検査
 
 `responseQuality.patterns` に書いた番号のパターンだけを実行します。既定は
@@ -369,6 +411,7 @@ Claude Code は hook の設定をセッションの起動時に読みます。�
 | `sendGate.mode` | `"block"`(既定)か `"allow"`。`"block"` は人に届く送信のツールを止め、`"allow"` は通す。書いていないときと、ほかの値のときは `"block"` として扱う |
 | `sendGate.extraTools[]` | 既定の送信のツールに足す、ツール名の正規表現。既定は空 |
 | `sendGate.draftHint` | 止めたときに示す、代わりの手段の文 |
+| `decisionGate` | 依頼者が中身を決めていない下書きと選択の停止。`enabled`(既定 `false`)、`draftTools` / `choiceTools`(ツール名の正規表現)、`draftFields`、`model`、`timeoutSec`、`maxMessages`、`onJudgeError`(`"block"` か `"pass"`)、`logPath` |
 | `noInlinePowershell.enabled` | 既定は `false`。使う場合だけ `true` にする |
 | `noInlinePowershell.cwdMatch` | 指定すると、cwd がそのディレクトリ名を含むときだけインライン提示を検査する(案件を限る用途) |
 | `noInlinePowershell.pasteRun` | 貼り付けて実行する形の検査。`enabled`(既定 `false`)、`scriptGlobs` と `docGlobs`(リポジトリ直下からの bash のパターン)、`hint`。cwdMatch によらず、依頼者の最後の入力より後に変えたファイルと、応答の本文を見る。スクリプトは、全体が `& { }` で包まれ、`param(`・`-ExecutionPolicy … -File`・ブロックの中の空行がないこと。文書と応答は `-ExecutionPolicy … -File` がないこと。差し戻し後の再生成ではファイルを見ない |
@@ -527,7 +570,7 @@ Skill は集計を読み、`harness.json`・hook・規則の変更前後を【�
 bash tests/run.sh
 ```
 
-hook 12本に合成の会話履歴 JSONL と入力 JSON を与え、差し戻し(終了コード2)と通過
+hook 13本に合成の会話履歴 JSONL と入力 JSON を与え、差し戻し(終了コード2)と通過
 (終了コード0)、承認の文字列、バイパスの文字列、設定なし、設定の壊れ、差し戻し回数の
 上限、検知ログの UTF-8 を確認します。hook や辞書を変えたら実行してください。
 

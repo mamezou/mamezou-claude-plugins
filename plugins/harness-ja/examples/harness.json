@@ -123,5 +123,15 @@
   },
   "projectHooksRelay": {
     "enabled": false
+  },
+  "decisionGate": {
+    "enabled": false,
+    "draftTools": "Gmail__(create_draft|update_draft)$",
+    "draftFields": ["to", "cc", "subject", "body"],
+    "choiceTools": "__close_decision$",
+    "model": "sonnet",
+    "timeoutSec": 60,
+    "maxMessages": 40,
+    "onJudgeError": "block"
   }
 }
