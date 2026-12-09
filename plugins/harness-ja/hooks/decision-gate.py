@@ -24,6 +24,7 @@
 # (その発言につき1回だけ。2回目からは判定に掛ける)。
 # 判定で止めた後は、依頼者が次に発言するまで、同じ宛先・同じ返信先の下書きを判定に掛けずに止める
 # (文面を少し変えて呼び直すと、判定の揺れで通ることがあるため)。この2つは、ログに残した記録で数える。
+# ログに書けないとき: バイパスは効かない (使ったことを記録できないものは通さない)。保留は効かない。
 # 判定を実行できなかったとき(呼び出しの失敗・時間切れ・読み取りの失敗)は止める。下書きは急がないので、
 # 通す側ではなく止める側に倒す (decisionGate.onJudgeError を "pass" にすると通す)。有効にした後の
 # 想定外の失敗(設定の値の誤りなど)も止める。文面が長すぎて全部を判定に渡せないときも止める。
@@ -47,7 +48,7 @@
 #   decisionGate.logPath       既定は .claude/harness-decision-gate.log (プロジェクトのルートから)
 # 試験用: HARNESS_DECISION_GATE_CMD を設定すると、claude の代わりにそのコマンドを、判定に渡す文のファイルを
 # 引数にして実行する。
-import json, os, re, subprocess, sys, tempfile, time
+import hashlib, json, os, re, subprocess, sys, tempfile, time
 
 BYPASS = '[hook-bypass: decision-gate]'
 
@@ -88,27 +89,85 @@ def find_config(inp):
     return None
 
 
+def log_line(sid, verdict, detail):
+    return '%s\t%s\t%s\t%s\n' % (time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), sid, verdict,
+                                 detail.replace('\n', ' ').replace('\t', ' ')[:500])
+
+
 def log(path, sid, verdict, detail):
+    """ログに1行足す。書けたら True。フォルダーが無ければ作る。"""
     try:
+        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
         with open(path, 'a', encoding='utf-8') as f:
-            f.write('%s\t%s\t%s\t%s\n' % (time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), sid, verdict,
-                                          detail.replace('\n', ' ')[:500]))
+            f.write(log_line(sid, verdict, detail))
+        return True
     except Exception:  # noqa
-        pass
+        return False
+
+
+LOG_TAIL = 400000  # ログは末尾のこのバイト数だけ読む (長く使っても、読む量が増えない)
+
+
+def parse_rows(text, sid):
+    out = []
+    for line in text.split('\n'):
+        c = line.split('\t')
+        if len(c) >= 4 and c[1] == sid:
+            out.append((c[2], c[3]))
+    return out
 
 
 def log_rows(path, sid):
     """ログから、このセッションの行を [(verdict, detail)] で返す。読めなければ空。"""
-    out = []
     try:
-        with open(path, encoding='utf-8', errors='replace') as f:
-            for line in f:
-                c = line.rstrip('\n').split('\t')
-                if len(c) >= 4 and c[1] == sid:
-                    out.append((c[2], c[3]))
+        with open(path, 'rb') as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - LOG_TAIL))
+            return parse_rows(f.read().decode('utf-8', 'replace'), sid)
     except Exception:  # noqa
-        pass
-    return out
+        return []
+
+
+def use_bypass(path, sid, state, name):
+    """バイパスを1回分使う。この発言でまだ使っていなければ記録して True。使用済み、または記録できなければ False。
+    読んでから書くまでをファイルのロックで囲み、同時の呼び出しが両方通らないようにする。"""
+    try:
+        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+        with open(path, 'a+', encoding='utf-8') as f:
+            try:
+                import fcntl
+                fcntl.flock(f, fcntl.LOCK_EX)
+            except Exception:  # noqa  ロックの無い環境では、ロックなしで続ける
+                pass
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - LOG_TAIL))
+            if any(v == 'BYPASS' and d.split(' ')[0] == state for v, d in parse_rows(f.read(), sid)):
+                return False
+            f.seek(0, 2)
+            f.write(log_line(sid, 'BYPASS', '%s %s' % (state, name)))
+            f.flush()
+            return True
+    except Exception:  # noqa
+        return False
+
+
+ID_FIELDS = ('replyToMessageId', 'reply_to_message_id', 'inReplyTo', 'in_reply_to', 'threadId', 'thread_id',
+             'draftId', 'draft_id')
+
+
+def hold_tokens(tin):
+    """止めた後の保留で「同じ下書き」とみなす目印。宛先のアドレス(表示名を除き小文字)と、返信先・下書きの番号。
+    どれか1つでも重なれば、同じ下書きとして扱う。目印が1つも取れない呼び出しは、保留の対象にしない。"""
+    toks = set()
+    to = tin.get('to')
+    to = to if isinstance(to, str) else json.dumps(to, ensure_ascii=False) if to else ''
+    for a in re.findall(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+', to):
+        toks.add('to:' + a.lower())
+    for f in ID_FIELDS:
+        v = tin.get(f)
+        if isinstance(v, (str, int)) and not isinstance(v, bool) and str(v).strip():
+            toks.add('id:' + hashlib.sha256(str(v).strip().encode('utf-8')).hexdigest()[:12])
+    return toks
 
 
 def unescape(s):
@@ -216,10 +275,12 @@ def read_transcript(path, report_re, card_re):
                 if not isinstance(inp, dict):
                     continue
                 if re.search(report_re, name) and isinstance(inp.get('text'), str):
-                    sent[b.get('id')] = len(turns)
+                    if isinstance(b.get('id'), str):
+                        sent[b['id']] = len(turns)
                     turns.append(('report', inp['text']))
                 elif re.search(card_re, name):
-                    sent[b.get('id')] = len(turns)
+                    if isinstance(b.get('id'), str):
+                        sent[b['id']] = len(turns)
                     opts = ['%s (%s)' % (o.get('label', ''), o.get('consequence')) if o.get('consequence') else
                             str(o.get('label', '')) for o in inp.get('options') or [] if isinstance(o, dict)]
                     turns.append(('report', '選択カード: %s (選択肢: %s)' % (inp.get('question') or '', ' / '.join(opts))))
@@ -232,7 +293,9 @@ def has_bypass(text):
 
 def clip(t, n):
     """長い文は、頭と末尾を残す (条件や断りは末尾に書かれることがある)。"""
-    return t if len(t) <= n else t[:n // 2] + '\n…(中略)…\n' + t[-(n // 2):]
+    mark = '\n…(中略)…\n'
+    half = max(1, (n - len(mark)) // 2)
+    return t if len(t) <= n else t[:half] + mark + t[-half:]
 
 
 def judge(prompt, model, timeout):
@@ -249,11 +312,15 @@ def judge(prompt, model, timeout):
             argv = ['claude', '-p', '--model', model, '--max-turns', '1', '--tools', '', '--strict-mcp-config',
                     '--setting-sources', '']
         env = dict(os.environ, HARNESS_DECISION_GATE='1', HARNESS_REPORT_JUDGE='1')
+        if not cmd:
+            # 判定の Claude の中で、プロジェクトの設定を見るほかの hook が動かないようにする
+            env.pop('HARNESS_CONFIG', None)
+            env.pop('CLAUDE_PROJECT_DIR', None)
         t0 = time.time()
         r = subprocess.run(argv, cwd=td, env=env, input=prompt, capture_output=True, text=True,
                            encoding='utf-8', errors='replace', timeout=timeout)
         left = timeout - (time.time() - t0)
-        if r.returncode != 0 and not cmd and left > 10:
+        if r.returncode != 0 and not cmd and left > 3:
             # 認証を設定ファイルに置いている環境では、設定を読まないと起動できない。1回だけ、読む形でやり直す
             r = subprocess.run(argv[:-2], cwd=td, env=env, input=prompt, capture_output=True, text=True,
                                encoding='utf-8', errors='replace', timeout=left)
@@ -350,22 +417,29 @@ def gate(inp, whole, cfg, path, name):
         return 0
 
     who = whole.get('principal') if isinstance(whole.get('principal'), str) and whole.get('principal') else '依頼者'
-    root = os.environ.get('CLAUDE_PROJECT_DIR') or os.path.dirname(os.path.dirname(path))
+    # ログの既定の置き場は、プロジェクトの設定フォルダー。設定ファイルが設定フォルダーの外にあるときは、その隣
+    cdir = os.path.dirname(os.path.abspath(path))
+    root = os.environ.get('CLAUDE_PROJECT_DIR') or (os.path.dirname(cdir) if os.path.basename(cdir) == '.claude' else None)
     lp = cfg.get('logPath') if isinstance(cfg.get('logPath'), str) and cfg.get('logPath') else '.claude/harness-decision-gate.log'
-    lp = lp if os.path.isabs(lp) else os.path.join(root, lp)
-    sid = re.sub(r'[^A-Za-z0-9_-]', '', str(inp.get('session_id') or '') or 'nosession')
+    if not os.path.isabs(lp):
+        lp = os.path.join(root, lp) if root else os.path.join(cdir, os.path.basename(lp))
+    tpath = str(inp.get('transcript_path') or '')
+    # セッションの番号が無い・記号だけのときは、会話の記録の場所から作る (別のセッションと混ぜない)
+    sid = re.sub(r'[^A-Za-z0-9_-]', '', str(inp.get('session_id') or '')) or \
+        'nosession-' + hashlib.sha256(tpath.encode('utf-8')).hexdigest()[:10]
 
     turns = read_transcript(inp.get('transcript_path') or '', r'__(post_message|edit_message)$',
                                    r'__request_decision$')
     said = [t for k, t in turns if k == 'principal']
-    # n は依頼者の発言の数。ログの「n=数」と比べて、依頼者が新しく発言したかを見る
-    n_said = 'n=%d' % len(said)
+    # 依頼者が新しく発言したかを見る目印: 発言の数、最後の発言の中身、会話の記録の場所。
+    # 会話を巻き戻して同じ数になっても、最後の発言が違えば別の場面として扱う。サブエージェントの記録とも混ぜない
+    n_said = 'n=%d:%s' % (len(said), hashlib.sha256(
+        ((said[-1] if said else '') + '\0' + tpath).encode('utf-8', 'replace')).hexdigest()[:12])
     past = log_rows(lp, sid)
     if said and has_bypass(said[-1]):
-        if not any(v == 'BYPASS' and d.split(' ')[0] == n_said for v, d in past):
-            log(lp, sid, 'BYPASS', '%s %s' % (n_said, name))
+        if use_bypass(lp, sid, n_said, name):
             return 0
-        # この発言のバイパスは使用済み。下の検査に進む
+        # この発言のバイパスは使用済みか、使ったことを記録できなかった。下の検査に進む
 
     if is_choice:
         # 依頼者あてのカードを、作業者が選択肢を指定して閉じる操作は、判定に掛けずに止める
@@ -395,9 +469,13 @@ def gate(inp, whole, cfg, path, name):
               % (name, ' / '.join(f for f in fields if f not in ('to', 'cc', 'bcc')), who), file=sys.stderr)
         return 2
     # 判定で止めた後は、依頼者が次に発言するまで、同じ宛先・同じ返信先の下書きを判定に掛けずに止める
-    key = 'key=' + re.sub(r'\s+', '', json.dumps([tin.get('to') or '', tin.get('replyToMessageId') or '',
-                                                   tin.get('draftId') or ''], ensure_ascii=False))[:120]
-    if any(v == 'NG' and d.split(' ')[:2] == [n_said, key] for v, d in past):
+    toks = hold_tokens(tin)
+    key = 'key=' + (','.join(sorted(toks))[:300] or '-')
+
+    def same(d):
+        c = d.split(' ')
+        return len(c) >= 2 and c[0] == n_said and c[1].startswith('key=') and toks & set(c[1][4:].split(','))
+    if any(v == 'NG' and same(d) for v, d in past):
         log(lp, sid, 'HELD', '%s %s %s' % (n_said, key, name))
         print('[依頼者の決定の確認] この宛先の下書きは、%sが決めていないとして、すでに止めています。%sの次の発言まで、\n'
               '文面を変えて呼び直しても通りません。事実と、おすすめの答え1つを、文面の案つきで%sに報告し、返事を待ってください。'

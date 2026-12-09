@@ -101,10 +101,21 @@ errhas long_draft_message '長すぎて'
 run held_first        2 "$NO"  "$(call mcp__Gmail__create_draft "$draft" "$tr" hold)"
 run held_retry        2 "$YES" "$(call mcp__Gmail__create_draft '{"to":"a@example.com","body":"少し変えた文面です。"}' "$tr" hold)"
 errhas held_message 'すでに止めています'
+run held_retry_name   2 "$YES" "$(call mcp__Gmail__create_draft '{"to":["担当者 <A@Example.com>"],"replyToMessageId":"m1","body":"表記を変えた宛先です。"}' "$tr" hold)"
 run held_other_to     0 "$YES" "$(call mcp__Gmail__create_draft '{"to":"b@example.com","body":"別の宛先です。"}' "$tr" hold)"
 trh="$tmp/th.jsonl"; cp "$tr" "$trh"
 jq -cn '{type:"user",origin:{kind:"human"},message:{content:"その文面で作ってください"}}' >> "$trh"
 run held_released     0 "$YES" "$(call mcp__Gmail__create_draft "$draft" "$trh" hold)"
+# 返信先や下書きの番号でも保留する。目印が取れない呼び出しは保留しない
+run held_id_first     2 "$NO"  "$(call mcp__Gmail__update_draft '{"draftId":"d9","body":"本文です。"}' "$tr" holdid)"
+run held_id_retry     2 "$YES" "$(call mcp__Gmail__update_draft '{"draftId":"d9","to":["c@example.com"],"body":"宛先を足した文面です。"}' "$tr" holdid)"
+run held_none_first   2 "$NO"  "$(call mcp__Gmail__create_draft '{"subject":"件名だけ"}' "$tr" holdnone)"
+run held_none_retry   0 "$YES" "$(call mcp__Gmail__create_draft '{"subject":"別の件名"}' "$tr" holdnone)"
+# 巻き戻し: 発言の数が同じでも、最後の発言が違えば保留は外れる
+trw="$tmp/tw.jsonl"; head -n 1 "$tr" > "$trw"; jq -cn '{type:"user",origin:{kind:"human"},message:{content:"断ってください"}}' >> "$trw"
+run rewind_first      2 "$NO"  "$(call mcp__Gmail__create_draft "$draft" "$trw" rew)"
+head -n 1 "$tr" > "$trw"; jq -cn '{type:"user",origin:{kind:"human"},message:{content:"受けてください"}}' >> "$trw"
+run rewind_released   0 "$YES" "$(call mcp__Gmail__create_draft "$draft" "$trw" rew)"
 # 判定の故障では保留しない
 run unknown_first     2 "exit 1 #" "$(call mcp__Gmail__create_draft "$draft" "$tr" unk)"
 run unknown_retry     0 "$YES" "$(call mcp__Gmail__create_draft "$draft" "$tr" unk)"
@@ -129,6 +140,11 @@ tr2="$tmp/t2.jsonl"; cp "$tr" "$tr2"
 jq -cn '{type:"user",origin:{kind:"human"},message:{content:"急ぎ\n[hook-bypass: decision-gate]"}}' >> "$tr2"
 run bypass            0 "$NO"  "$(call mcp__Gmail__create_draft "$draft" "$tr2" byp)"
 run bypass_once       2 "$NO"  "$(call mcp__Gmail__create_draft "$draft" "$tr2" byp)"
+# ログに書けないときは、バイパスを通さない。セッションの番号が記号だけでも動く
+echo '{"decisionGate":{"enabled":true,"logPath":"/proc/nowhere/x.log"}}' > "$tmp/nolog.json"
+HARNESS_CONFIG="$tmp/nolog.json" run bypass_nolog 2 "$NO" "$(call mcp__Gmail__create_draft "$draft" "$tr2")"
+HARNESS_CONFIG="$tmp/nolog.json" run nolog_judged 0 "$YES" "$(call mcp__Gmail__create_draft "$draft")"
+run odd_sid           2 "$NO"  "$(call mcp__Gmail__create_draft "$draft" "$tr" '日本語だけ')"
 run bypass_choice     0 "$NO"  "$(call mcp__hearthbot__close_decision '{"message_id":"cmsg_CARD","chose":1}' "$tr2")"
 tr3="$tmp/t3.jsonl"; cp "$tr" "$tr3"
 jq -cn '{type:"user",origin:{kind:"human"},message:{content:"[hook-bypass: decision-gate] とは何ですか"}}' >> "$tr3"
@@ -173,5 +189,34 @@ HARNESS_CONFIG="$tmp/absent.json" run config_fallback 2 "$NO" "$(call mcp__Gmail
 # 文字の扱い: ロケールが C でも、日本語の入った設定を読める
 echo '{"principal":"依頼者","decisionGate":{"enabled":true}}' > "$tmp/ja.json"
 LC_ALL=C LANG=C HARNESS_CONFIG="$tmp/ja.json" run locale_c 2 "$NO" "$(call mcp__Gmail__create_draft "$draft")"
+# ログの置き場: 設定ファイルが設定フォルダーの外にあり、CLAUDE_PROJECT_DIR も無いときは、設定ファイルの隣に作る
+mkdir -p "$tmp/alone"; echo '{"decisionGate":{"enabled":true}}' > "$tmp/alone/h.json"
+( unset CLAUDE_PROJECT_DIR; HARNESS_CONFIG="$tmp/alone/h.json" run log_beside 2 "$NO" "$(call mcp__Gmail__create_draft "$draft")" )
+if grep -q NG "$tmp/alone/harness-decision-gate.log" 2>/dev/null; then echo "OK log_beside_file"; else echo "NG log_beside_file"; ng=$((ng+1)); fi
+# 本番の呼び出し: 仮の claude を PATH に置く。設定を読まない形で失敗したら、1回だけ読む形でやり直す。
+# 判定の Claude には HARNESS_CONFIG と CLAUDE_PROJECT_DIR を渡さず、文は標準入力で渡す
+mkdir -p "$tmp/bin"
+cat > "$tmp/bin/claude" <<'FAKE'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE_LOG"
+[ -n "${HARNESS_CONFIG:-}${CLAUDE_PROJECT_DIR:-}" ] && { echo env-leak >&2; exit 9; }
+cat | grep -q '"draft"' || { echo no-stdin >&2; exit 8; }
+case "$*" in *--setting-sources*) [ "${FAKE_MODE:-}" = needs-settings ] && { echo auth >&2; exit 1; } ;; esac
+[ "${FAKE_MODE:-}" = always-fail ] && { echo down >&2; exit 1; }
+echo '{"decided": true, "undecided": []}'
+FAKE
+chmod +x "$tmp/bin/claude"
+real() { # 名前 期待 モード
+  local got; : > "$tmp/fake.log"
+  call mcp__Gmail__create_draft "$draft" | env -u HARNESS_DECISION_GATE_CMD PATH="$tmp/bin:$PATH" FAKE_LOG="$tmp/fake.log" FAKE_MODE="$3" python3 "$dg" >/dev/null 2>"$tmp/err"; got=$?
+  if [ "$got" = "$2" ]; then echo "OK $1"; else echo "NG $1 期待 $2 実際 $got"; ng=$((ng+1)); fi
+}
+real real_first 0 ''
+eq real_first_calls "$(wc -l < "$tmp/fake.log" | tr -d ' ')" '1'
+eq real_first_args  "$(grep -c -- '--tools  --strict-mcp-config --setting-sources' "$tmp/fake.log")" '1'
+real real_retry 0 needs-settings
+eq real_retry_calls "$(wc -l < "$tmp/fake.log" | tr -d ' ')" '2'
+real real_fail 2 always-fail
+errhas real_fail_cause 'down'
 if grep -q NG "$cdir/harness-decision-gate.log" && grep -q UNKNOWN "$cdir/harness-decision-gate.log"; then echo "OK log"; else echo "NG log"; ng=$((ng+1)); fi
 rm -rf "$tmp"; echo "NG の数: $ng"; exit $ng
