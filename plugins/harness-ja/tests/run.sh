@@ -1530,6 +1530,12 @@ else
   check "REPORT 報告の投稿の検査 (tests/report-check.test.sh)" 0 1
 fi
 
+if bash "$SCRIPT_DIR/decision-gate.test.sh" >/dev/null 2>&1; then
+  check "DECISION 依頼者が決めていない下書きと選択の停止 (tests/decision-gate.test.sh)" 0 0
+else
+  check "DECISION 依頼者が決めていない下書きと選択の停止 (tests/decision-gate.test.sh)" 0 1
+fi
+
 echo
 echo "PASS ${pass} / FAIL ${fail}"
 if [[ "$fail" -ne 0 ]]; then
