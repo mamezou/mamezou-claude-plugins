@@ -132,6 +132,7 @@
     "model": "sonnet",
     "timeoutSec": 60,
     "maxMessages": 40,
+    "maxDraftChars": 30000,
     "onJudgeError": "block"
   }
 }
