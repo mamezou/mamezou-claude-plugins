@@ -22,11 +22,11 @@
 
 | 種別 | 内容 |
 |---|---|
-| hooks(10本) | クラウド変更コマンドの停止、設定・規則ファイルの保護、応答の文体検査、送付文面の事前検査、必読資料の先読みの強制、ツールの結果の検査、人に届く送信のツールの停止、インライン PowerShell の禁止、クラウドのセッションでのプロジェクトの hook の中継(任意) |
+| hooks(13本) | クラウド変更コマンドの停止、設定・規則ファイルの保護、応答の文体検査、送付文面の事前検査、Bashでの送付文面書き換え停止、必読資料の先読みの強制、ツールの結果の検査、人に届く送信のツールの停止、依頼者への報告の投稿検査と文の組み立て判定、依頼者が中身を決めていない下書きと選択の停止(任意)、インライン PowerShell の禁止(任意)、クラウドのセッションでのプロジェクトの hook の中継(任意) |
 | Output Style | `Concise JA`。簡潔な日本語応答と、返信文体の規則 |
 | rules テンプレート(3本) | 着手と承認、文章の書き方、サブエージェントへの委任 |
 | Skills(3本) | `/harness-ja:harness-init`(初期設定)、`/harness-ja:harness-review`(検知ログのレビュー)、`/harness-ja:project-rules`(働き方の決まりを claude.ai のプロジェクトへ入れる) |
-| tests | hook 10本の合成入力テスト。`bash tests/run.sh` |
+| tests | hook 13本の合成入力テスト。`bash tests/run.sh` |
 
 ## 用語
 
@@ -103,7 +103,7 @@ Stop の2本と PostToolUse の1本は同じ文を出しますが、応答とツ
 
 送付文面の事前検査に、既定は無効の検査を3つ追加しました。`draftPrecheck.checks` に `true` と
 書いたプロジェクトでだけ動きます。3つのキーを書いていないプロジェクトの hook の動作は、0.7.0 と同じです。
-Output Style「Concise JA」の「語の選び方」の表には、97行を追加しました(44行から141行。下の「語の表」)。
+Output Style「Concise JA」の「語の選び方」の表は、標準の技術用語・実務用語(タスク、スコープ、デフォルト、ゲート等)の過剰な言い換えを除いた113行です(下の「語の表」)。
 
 ```json
 "draftPrecheck": {
@@ -140,7 +140,7 @@ Bash での書き換えを止めた後の Write と Edit が検査を通らな�
 - 止めたときは、`1行: 足り → 十分である(否定は不足する) [表の行: 足りる]` のように、行、当たった字、使う語、表の行を示します
 - 「」と『』の中、コードブロック(``` と `~~~`)、バッククォートの中、URL は見ません
 - Edit と MultiEdit は、置き換えた後の全文で上の場所を判定し、編集で増えた行の当たりだけを止めます。既にある「」やコードブロックの中だけを書き換える編集と、編集の前からある行は止めません。前の全文が読めないときは、渡された文だけで判定します
-- 表の141行のうち20行は、別の語や正式な用語と区別できないため、hook では見ません(お願いする、〜ベース、スコープ、フロー、タスク、フェーズ、リソース / コミット / デフォルト など)。理由は写しの4列目に書いてあります
+- 表の113行のうち11行は、別の語や正式な用語と区別できないため、hook では見ません(お願いする、〜ベース、〜系、圧縮、一番 など)。理由は写しの4列目に書いてあります
 - 写しの1行は、表の1行の語と活用の形だけに当てます(「確かめること」「確かめます」「確かめ方」は、それぞれの行が、その行の使う語を示します)
 - 写しの4列目に書いた言い回し(「物足りない」「取るに足りない」「足し算」など)は、当たりから除きます
 - プロジェクトで行を外すときは、`colloquial.excludeTerms[]` に写しの1列目の語を書きます(例: `["足りる", "作りました"]`)
@@ -411,7 +411,7 @@ Claude Code は hook の設定をセッションの起動時に読みます。�
 | `draftPrecheck.colloquial` | 話し言葉の語の検査(`checks.colloquialTerms`)の設定。`excludeTerms[]` は語の表から外す行の語、`extraTerms[]` は語の表に追加する語(`pattern`、`use`、`term`、`except`、`targets`) |
 | `draftPrecheck.dates` | 日付の検査(`checks.dates`)の設定。`targets[]` と `strictTargets[]` は対象のファイルの case パターン。`targets[]` は「2026年7月時点」のように、いつの値かを示す日付を通し、`strictTargets[]` は本文の日付をすべて止める。`recordHeadings` は記録の節の見出しの正規表現。表の行、コードブロック、URL、ファイル名、記録の節の日付は止めない |
 | `draftPrecheck.bashWriteDirs[]` | Bash での書き換えを止めるフォルダー(パスの一部の文字列)。`checks.bashWrites` が `true` のときに使う |
-| `requireReading.rules[]` | 編集対象(`target`)と必読資料(`requiredReadPattern`)の対応表。`mode: "logs"` で作業ログの特例 |
+| `requireReading.rules[]` | 編集対象(`target`)と必読資料(`requiredReadPattern`)の対応表。`mode: "logs"` で作業ログの特例。`requireReading.onMissingTranscript` を `"warn"` にすると、クラウドコンテナ等で `transcript_path` が取得できないときにハードブロックせず警告のみで通す(既定 `"block"`) |
 | `requireReading.toolRules[]` | 外部へ書き込むツール(`tool`)と、先に呼んでおく読み取りのツール(`requiredTool`)の対応表。`sameInput` に、値が等しいことを求める引数の組を書く。既定は空 |
 | `toolResultCheck.rules[]` | ツール(`tool`)と、結果にあるはずの成立の印(`successPattern`)の対応表。既定は空 |
 | `sendGate.mode` | `"block"`(既定)か `"allow"`。`"block"` は人に届く送信のツールを止め、`"allow"` は通す。書いていないときと、ほかの値のときは `"block"` として扱う |

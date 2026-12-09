@@ -32,8 +32,9 @@
 #   - 依頼者の最後のテキスト入力に [hook-bypass: resource-reading] がそれだけの行としてある
 #
 # 設定 (.claude/harness.json):
-#   requireReading.enabled      false で無効化
-#   requireReading.rules[]      target / requiredReadPattern / hint / mode
+#   requireReading.enabled              false で無効化
+#   requireReading.onMissingTranscript  "block" (既定) / "warn" (クラウドコンテナ等で transcript が取得できないときに警告のみで通す)
+#   requireReading.rules[]              target / requiredReadPattern / hint / mode
 #   requireReading.toolRules[]  tool / requiredTool / sameInput / hint
 #   設定ファイルが無い、または rules と toolRules がどちらも空なら何もしない
 
@@ -97,6 +98,10 @@ MSG
 
   transcript=$(printf '%s' "$input" | jq -r '.transcript_path // empty')
   if [[ -z "$transcript" || ! -f "$transcript" ]]; then
+    if [[ "$(cfg '.requireReading.onMissingTranscript' 'block')" == "warn" ]]; then
+      printf '[必読資料の未読: 警告] transcript が取得できない環境のため、%s の事前読み取り確認をスキップして通しました。\n' "$hint" >&2
+      return 0
+    fi
     cat >&2 <<MSG
 [必読資料の未読]
 transcript が取得できないため、${hint} を読んだかを確認できません。
@@ -198,6 +203,10 @@ fi
 # 4) transcript 取得
 transcript=$(printf '%s' "$input" | jq -r '.transcript_path // empty')
 if [[ -z "$transcript" || ! -f "$transcript" ]]; then
+  if [[ "$(cfg '.requireReading.onMissingTranscript' 'block')" == "warn" ]]; then
+    printf '[必読資料の未読: 警告] transcript が取得できない環境のため、%s の事前読み取り確認をスキップして通しました。\n' "$target_name" >&2
+    exit 0
+  fi
   cat >&2 <<MSG
 [必読資料の未読]
 transcript が取得できないため、直近の資料参照を確認できません。
