@@ -116,6 +116,28 @@ trw="$tmp/tw.jsonl"; head -n 1 "$tr" > "$trw"; jq -cn '{type:"user",origin:{kind
 run rewind_first      2 "$NO"  "$(call mcp__Gmail__create_draft "$draft" "$trw" rew)"
 head -n 1 "$tr" > "$trw"; jq -cn '{type:"user",origin:{kind:"human"},message:{content:"受けてください"}}' >> "$trw"
 run rewind_released   0 "$YES" "$(call mcp__Gmail__create_draft "$draft" "$trw" rew)"
+# 巻き戻し: 発言の数と最後の発言が同じでも、途中の発言が違えば保留は外れる
+trm="$tmp/tm.jsonl"
+mid() { head -n 1 "$tr" > "$trm"; jq -cn --arg t "$1" '{type:"user",origin:{kind:"human"},message:{content:$t}}' >> "$trm"; jq -cn '{type:"user",origin:{kind:"human"},message:{content:"はい"}}' >> "$trm"; }
+mid '受ける案でよいですか、への返事'
+run rewind_mid_first    2 "$NO"  "$(call mcp__Gmail__create_draft "$draft" "$trm" rewm)"
+run rewind_mid_held     2 "$YES" "$(call mcp__Gmail__create_draft "$draft" "$trm" rewm)"
+# 作業者が報告を足しても、保留は外れない
+jq -cn '{type:"assistant",message:{content:[{type:"tool_use",id:"x1",name:"mcp__hearthbot__post_message",input:{text:"足した報告"}}]}}' >> "$trm"
+run report_keeps_hold   2 "$YES" "$(call mcp__Gmail__create_draft "$draft" "$trm" rewm)"
+mid '断る案でよいですか、への返事'
+run rewind_mid_released 0 "$YES" "$(call mcp__Gmail__create_draft "$draft" "$trm" rewm)"
+# 宛先が多くても、目印は途中で切れない (どれも 15 字で、ログの行に丸ごと残る)
+many=$(python3 -c 'import json; print(json.dumps({"to": ["user%02d-with-a-long-local-part@example.com" % i for i in range(30)], "body": "本文です。"}))')
+run many_first        2 "$NO"  "$(call mcp__Gmail__create_draft "$many" "$tr" many)"
+run many_retry        2 "$YES" "$(call mcp__Gmail__create_draft "$many" "$tr" many)"
+eq many_tokens_whole "$(grep "	many	NG" "$cdir/harness-decision-gate.log" | cut -f4 | cut -d' ' -f2 | sed 's/^key=//' | tr ',' '\n' | grep -vcE '^(to|id):[0-9a-f]{12}$')" '0'
+# tool_result の番号が文字列でなくても落ちない
+trt="$tmp/tt.jsonl"
+{ jq -cn '{type:"user",message:{content:"メールを見て"}}'
+  jq -cn '{type:"user",message:{content:[{type:"tool_result",tool_use_id:["a"],is_error:true,content:"x"},{type:"tool_result",tool_use_id:{"a":1},is_error:true,content:"x"}]}}'
+} > "$trt"
+run odd_result_id     0 "$YES" "$(call mcp__Gmail__create_draft "$draft" "$trt")"
 # 判定の故障では保留しない
 run unknown_first     2 "exit 1 #" "$(call mcp__Gmail__create_draft "$draft" "$tr" unk)"
 run unknown_retry     0 "$YES" "$(call mcp__Gmail__create_draft "$draft" "$tr" unk)"
@@ -144,6 +166,14 @@ run bypass_once       2 "$NO"  "$(call mcp__Gmail__create_draft "$draft" "$tr2" 
 echo '{"decisionGate":{"enabled":true,"logPath":"/proc/nowhere/x.log"}}' > "$tmp/nolog.json"
 HARNESS_CONFIG="$tmp/nolog.json" run bypass_nolog 2 "$NO" "$(call mcp__Gmail__create_draft "$draft" "$tr2")"
 HARNESS_CONFIG="$tmp/nolog.json" run nolog_judged 0 "$YES" "$(call mcp__Gmail__create_draft "$draft")"
+# ログが読む範囲(末尾 40 万バイト)より長く、日本語の途中から読むことになっても、バイパスと保留が動く
+mkdir -p "$tmp/big"; echo '{"decisionGate":{"enabled":true,"logPath":"'"$tmp"'/big/g.log"}}' > "$tmp/big.json"
+for pad in 0 1 2; do
+  python3 -c 'import sys; open(sys.argv[1], "w", encoding="utf-8").write("x" * int(sys.argv[2]) + "2026-01-01T00:00:00Z\tother\tNG\t日本語の理由がここに入ります。\n" * 9000)' "$tmp/big/g.log" "$pad"
+  HARNESS_CONFIG="$tmp/big.json" run "big_bypass_$pad"      0 "$NO"  "$(call mcp__Gmail__create_draft "$draft" "$tr2" "big$pad")"
+  HARNESS_CONFIG="$tmp/big.json" run "big_bypass_once_$pad" 2 "$NO"  "$(call mcp__Gmail__create_draft "$draft" "$tr2" "big$pad")"
+  HARNESS_CONFIG="$tmp/big.json" run "big_held_$pad"        2 "$YES" "$(call mcp__Gmail__create_draft "$draft" "$tr2" "big$pad")"
+done
 run odd_sid           2 "$NO"  "$(call mcp__Gmail__create_draft "$draft" "$tr" '日本語だけ')"
 run bypass_choice     0 "$NO"  "$(call mcp__hearthbot__close_decision '{"message_id":"cmsg_CARD","chose":1}' "$tr2")"
 tr3="$tmp/t3.jsonl"; cp "$tr" "$tr3"
@@ -193,6 +223,10 @@ LC_ALL=C LANG=C HARNESS_CONFIG="$tmp/ja.json" run locale_c 2 "$NO" "$(call mcp__
 mkdir -p "$tmp/alone"; echo '{"decisionGate":{"enabled":true}}' > "$tmp/alone/h.json"
 ( unset CLAUDE_PROJECT_DIR; HARNESS_CONFIG="$tmp/alone/h.json" run log_beside 2 "$NO" "$(call mcp__Gmail__create_draft "$draft")" )
 if grep -q NG "$tmp/alone/harness-decision-gate.log" 2>/dev/null; then echo "OK log_beside_file"; else echo "NG log_beside_file"; ng=$((ng+1)); fi
+# 設定に書いた相対のログの場所は、フォルダーの部分も含めて、設定ファイルの隣から数える
+echo '{"decisionGate":{"enabled":true,"logPath":"logs/dg.log"}}' > "$tmp/alone/rel.json"
+( unset CLAUDE_PROJECT_DIR; HARNESS_CONFIG="$tmp/alone/rel.json" run log_relative 2 "$NO" "$(call mcp__Gmail__create_draft "$draft")" )
+if grep -q NG "$tmp/alone/logs/dg.log" 2>/dev/null; then echo "OK log_relative_file"; else echo "NG log_relative_file"; ng=$((ng+1)); fi
 # 本番の呼び出し: 仮の claude を PATH に置く。設定を読まない形で失敗したら、1回だけ読む形でやり直す。
 # 判定の Claude には HARNESS_CONFIG と CLAUDE_PROJECT_DIR を渡さず、文は標準入力で渡す
 mkdir -p "$tmp/bin"
@@ -208,7 +242,7 @@ FAKE
 chmod +x "$tmp/bin/claude"
 real() { # 名前 期待 モード
   local got; : > "$tmp/fake.log"
-  call mcp__Gmail__create_draft "$draft" | env -u HARNESS_DECISION_GATE_CMD PATH="$tmp/bin:$PATH" FAKE_LOG="$tmp/fake.log" FAKE_MODE="$3" python3 "$dg" >/dev/null 2>"$tmp/err"; got=$?
+  call mcp__Gmail__create_draft "$draft" | env -u HARNESS_DECISION_GATE_CMD HARNESS_CONFIG="$cdir/harness.json" PATH="$tmp/bin:$PATH" FAKE_LOG="$tmp/fake.log" FAKE_MODE="$3" python3 "$dg" >/dev/null 2>"$tmp/err"; got=$?
   if [ "$got" = "$2" ]; then echo "OK $1"; else echo "NG $1 期待 $2 実際 $got"; ng=$((ng+1)); fi
 }
 real real_first 0 ''
@@ -218,5 +252,6 @@ real real_retry 0 needs-settings
 eq real_retry_calls "$(wc -l < "$tmp/fake.log" | tr -d ' ')" '2'
 real real_fail 2 always-fail
 errhas real_fail_cause 'down'
+if grep -q env-leak "$tmp/err"; then echo "NG real_env_removed"; ng=$((ng+1)); else echo "OK real_env_removed"; fi
 if grep -q NG "$cdir/harness-decision-gate.log" && grep -q UNKNOWN "$cdir/harness-decision-gate.log"; then echo "OK log"; else echo "NG log"; ng=$((ng+1)); fi
 rm -rf "$tmp"; echo "NG の数: $ng"; exit $ng

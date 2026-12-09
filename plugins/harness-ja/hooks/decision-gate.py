@@ -133,7 +133,7 @@ def use_bypass(path, sid, state, name):
     読んでから書くまでをファイルのロックで囲み、同時の呼び出しが両方通らないようにする。"""
     try:
         os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
-        with open(path, 'a+', encoding='utf-8') as f:
+        with open(path, 'a+b') as f:
             try:
                 import fcntl
                 fcntl.flock(f, fcntl.LOCK_EX)
@@ -141,28 +141,32 @@ def use_bypass(path, sid, state, name):
                 pass
             f.seek(0, 2)
             f.seek(max(0, f.tell() - LOG_TAIL))
-            if any(v == 'BYPASS' and d.split(' ')[0] == state for v, d in parse_rows(f.read(), sid)):
+            # 末尾の途中から読むので、文字の途中で切れることがある。バイトで読み、読めない所は置き換える
+            rows = parse_rows(f.read().decode('utf-8', 'replace'), sid)
+            if any(v == 'BYPASS' and d.split(' ')[0] == state for v, d in rows):
                 return False
             f.seek(0, 2)
-            f.write(log_line(sid, 'BYPASS', '%s %s' % (state, name)))
+            f.write(log_line(sid, 'BYPASS', '%s %s' % (state, name)).encode('utf-8', 'replace'))
             f.flush()
             return True
     except Exception:  # noqa
         return False
 
 
+MAX_TOKENS = 24  # ログの1行に書く目印の数の上限 (1つ 15 字。行の長さの上限に収める)
 ID_FIELDS = ('replyToMessageId', 'reply_to_message_id', 'inReplyTo', 'in_reply_to', 'threadId', 'thread_id',
              'draftId', 'draft_id')
 
 
 def hold_tokens(tin):
     """止めた後の保留で「同じ下書き」とみなす目印。宛先のアドレス(表示名を除き小文字)と、返信先・下書きの番号。
-    どれか1つでも重なれば、同じ下書きとして扱う。目印が1つも取れない呼び出しは、保留の対象にしない。"""
+    どれか1つでも重なれば、同じ下書きとして扱う。目印が1つも取れない呼び出しは、保留の対象にしない。
+    目印はどれも同じ長さのハッシュにする (ログに書くとき、途中で切れた目印が残らないように)。"""
     toks = set()
     to = tin.get('to')
     to = to if isinstance(to, str) else json.dumps(to, ensure_ascii=False) if to else ''
     for a in re.findall(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+', to):
-        toks.add('to:' + a.lower())
+        toks.add('to:' + hashlib.sha256(a.lower().encode('utf-8')).hexdigest()[:12])
     for f in ID_FIELDS:
         v = tin.get(f)
         if isinstance(v, (str, int)) and not isinstance(v, bool) and str(v).strip():
@@ -258,7 +262,7 @@ def read_transcript(path, report_re, card_re):
             c = (row.get('message') or {}).get('content')
             for b in c if isinstance(c, list) else []:
                 if isinstance(b, dict) and b.get('type') == 'tool_result' and b.get('is_error') \
-                        and b.get('tool_use_id') in sent:
+                        and isinstance(b.get('tool_use_id'), str) and b['tool_use_id'] in sent:
                     failed.add(sent[b['tool_use_id']])
         if typ == 'user':
             for mid, text in principal_texts(row):
@@ -420,21 +424,24 @@ def gate(inp, whole, cfg, path, name):
     # ログの既定の置き場は、プロジェクトの設定フォルダー。設定ファイルが設定フォルダーの外にあるときは、その隣
     cdir = os.path.dirname(os.path.abspath(path))
     root = os.environ.get('CLAUDE_PROJECT_DIR') or (os.path.dirname(cdir) if os.path.basename(cdir) == '.claude' else None)
-    lp = cfg.get('logPath') if isinstance(cfg.get('logPath'), str) and cfg.get('logPath') else '.claude/harness-decision-gate.log'
-    if not os.path.isabs(lp):
-        lp = os.path.join(root, lp) if root else os.path.join(cdir, os.path.basename(lp))
+    lp = cfg.get('logPath') if isinstance(cfg.get('logPath'), str) and cfg.get('logPath') else None
+    if lp is None:
+        lp = os.path.join(root, '.claude', 'harness-decision-gate.log') if root else \
+            os.path.join(cdir, 'harness-decision-gate.log')
+    elif not os.path.isabs(lp):
+        lp = os.path.join(root or cdir, lp)  # 設定に書いた相対の場所は、フォルダーの部分も含めてそのまま使う
     tpath = str(inp.get('transcript_path') or '')
     # セッションの番号が無い・記号だけのときは、会話の記録の場所から作る (別のセッションと混ぜない)
     sid = re.sub(r'[^A-Za-z0-9_-]', '', str(inp.get('session_id') or '')) or \
         'nosession-' + hashlib.sha256(tpath.encode('utf-8')).hexdigest()[:10]
 
-    turns = read_transcript(inp.get('transcript_path') or '', r'__(post_message|edit_message)$',
-                                   r'__request_decision$')
+    turns = read_transcript(tpath, r'__(post_message|edit_message)$', r'__request_decision$')
     said = [t for k, t in turns if k == 'principal']
-    # 依頼者が新しく発言したかを見る目印: 発言の数、最後の発言の中身、会話の記録の場所。
-    # 会話を巻き戻して同じ数になっても、最後の発言が違えば別の場面として扱う。サブエージェントの記録とも混ぜない
+    # 依頼者が新しく発言したかを見る目印: 発言の数、これまでの発言の全部、会話の記録の場所。
+    # 会話を巻き戻して同じ数・同じ最後の発言になっても、途中の発言が違えば別の場面として扱う。
+    # 作業者の報告は入れない (作業者が報告を足して、目印を変えられないように)。サブエージェントの記録とも混ぜない
     n_said = 'n=%d:%s' % (len(said), hashlib.sha256(
-        ((said[-1] if said else '') + '\0' + tpath).encode('utf-8', 'replace')).hexdigest()[:12])
+        (json.dumps(said, ensure_ascii=False) + '\0' + tpath).encode('utf-8', 'replace')).hexdigest()[:12])
     past = log_rows(lp, sid)
     if said and has_bypass(said[-1]):
         if use_bypass(lp, sid, n_said, name):
@@ -470,7 +477,7 @@ def gate(inp, whole, cfg, path, name):
         return 2
     # 判定で止めた後は、依頼者が次に発言するまで、同じ宛先・同じ返信先の下書きを判定に掛けずに止める
     toks = hold_tokens(tin)
-    key = 'key=' + (','.join(sorted(toks))[:300] or '-')
+    key = 'key=' + (','.join(sorted(toks)[:MAX_TOKENS]) or '-')
 
     def same(d):
         c = d.split(' ')
