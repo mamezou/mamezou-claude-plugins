@@ -127,7 +127,7 @@
   "decisionGate": {
     "enabled": false,
     "draftTools": "Gmail__(create_draft|update_draft)$",
-    "draftFields": ["to", "cc", "subject", "body"],
+    "draftFields": ["to", "cc", "bcc", "subject", "body", "htmlBody"],
     "choiceTools": "__close_decision$",
     "model": "sonnet",
     "timeoutSec": 60,

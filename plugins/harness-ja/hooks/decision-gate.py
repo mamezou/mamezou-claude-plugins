@@ -15,6 +15,8 @@
 #     その中身だけ、無ければ本文の全体。会話を要約した行 (isCompactSummary) は、作業者の案を含むため集めない
 #   - hearthRelayRows のうち author_kind が owner の行の text (取りまとめ役のセッションが転送した
 #     ときに、サーバーが写した依頼者の発言)。取りまとめ役のメモは集めない
+#   - 作業の途中に届いた発言 (type が attachment、attachment.type が queued_command の行)。こちらは
+#     attachment.origin.kind が human と明記された行だけを集める。依頼者がカードを押した記録もこの形で届く
 # 判定には、作業者が依頼者に出した報告(post_message の本文)も、時刻の順に並べて渡す。依頼者の
 # 「それで」「はい」が、どの案への返事かを読めるようにするため。報告そのものは、依頼者の決定として扱わない。
 #
@@ -28,7 +30,8 @@
 # 設定 (.claude/harness.json。既定は無効):
 #   decisionGate.enabled       true で有効
 #   decisionGate.draftTools    下書きのツール名の正規表現。既定は Gmail__(create_draft|update_draft)$
-#   decisionGate.draftFields   文面として判定に渡す引数。既定は to / cc / subject / body
+#   decisionGate.draftFields   文面として判定に渡す引数。既定は to / cc / bcc / subject / body / htmlBody。
+#                              宛先のほかに渡す中身が1つも無い呼び出しは、検査できないため止める
 #   decisionGate.choiceTools   依頼者の代わりに選択肢を選ぶツール名の正規表現。既定は __close_decision$
 #                              (chose のある呼び出しは必ず止める。chose の無い呼び出し = 取り下げ は通す)
 #   decisionGate.model         既定は sonnet
@@ -73,7 +76,10 @@ def find_config(inp):
         f = os.path.join(d, '.claude/harness.json')
         if os.path.isfile(f):
             return f
-        d = os.path.dirname(d)
+        up = os.path.dirname(d)
+        if up == d:
+            break
+        d = up
     return None
 
 
@@ -114,7 +120,10 @@ def principal_texts(row):
             out.append((r.get('id') or '', r['text']))
     if row.get('isMeta') or row.get('isCompactSummary') or row.get('isVisibleInTranscriptOnly'):
         return out
-    if (row.get('origin') or {}).get('kind', 'human') != 'human' or row.get('turnOrigin', 'human') != 'human':
+    origin = row.get('origin')
+    if origin is not None and not isinstance(origin, dict):
+        return out
+    if (origin or {}).get('kind', 'human') != 'human' or (row.get('turnOrigin') or 'human') != 'human':
         return out
     t = user_text(row)
     if not t or not t.strip():
@@ -132,13 +141,27 @@ def principal_texts(row):
     return out
 
 
+def queued_row(row):
+    """作業の途中に届いた入力 (attachment / queued_command) を、user 行と同じ形に直す。
+    こちらは origin.kind が human と明記された行と、サーバーが写した発言の付いた行だけを使う。"""
+    a = row.get('attachment')
+    if not (isinstance(a, dict) and a.get('type') == 'queued_command'):
+        return None
+    origin = a.get('origin')
+    human = isinstance(origin, dict) and origin.get('kind') == 'human' and not a.get('isMeta')
+    prompt = a.get('prompt')
+    return {'isMeta': not human, 'origin': {'kind': 'human'} if human else {'kind': 'other'},
+            'hearthRelayRows': a.get('hearthRelayRows'),
+            'message': {'content': prompt if isinstance(prompt, (str, list)) else ''}}
+
+
 def read_transcript(path, report_re, card_re):
-    """会話の記録から、やり取り [(kind, text)] と、カード {message_id: {question, options}} を返す。"""
-    turns, seen, cards, pending = [], set(), {}, {}
+    """会話の記録から、やり取り [(kind, text)] を古い順に返す。"""
+    turns, seen = [], set()
     try:
         lines = open(path, encoding='utf-8', errors='replace').read().split('\n')
     except Exception:  # noqa
-        return turns, cards
+        return turns
     for line in lines:
         if not line.strip():
             continue
@@ -146,7 +169,12 @@ def read_transcript(path, report_re, card_re):
             row = json.loads(line)
         except Exception:  # noqa
             continue
+        if not isinstance(row, dict):
+            continue
         typ = row.get('type')
+        if typ == 'attachment':
+            row = queued_row(row)
+            typ = 'user' if row else None
         if typ == 'user':
             for mid, text in principal_texts(row):
                 if mid:  # 同じ発言が直接と転送の両方で届くときだけ除く。番号の無い発言は、同じ文でも別の発言
@@ -154,25 +182,20 @@ def read_transcript(path, report_re, card_re):
                         continue
                     seen.add(mid)
                 turns.append(('principal', text))
-            c = (row.get('message') or {}).get('content')
-            if isinstance(c, list):
-                for b in c:
-                    if isinstance(b, dict) and b.get('type') == 'tool_result' and b.get('tool_use_id') in pending:
-                        m = re.search(r'cmsg_[A-Za-z0-9]+', json.dumps(b.get('content'), ensure_ascii=False))
-                        if m:
-                            cards[m.group(0)] = pending[b['tool_use_id']]
         elif typ == 'assistant':
             for b in (row.get('message') or {}).get('content') or []:
                 if not (isinstance(b, dict) and b.get('type') == 'tool_use'):
                     continue
                 name, inp = b.get('name') or '', b.get('input') or {}
+                if not isinstance(inp, dict):
+                    continue
                 if re.search(report_re, name) and isinstance(inp.get('text'), str):
                     turns.append(('report', inp['text']))
                 elif re.search(card_re, name):
-                    pending[b.get('id')] = inp
-                    opts = [str(o.get('label', '')) for o in inp.get('options') or [] if isinstance(o, dict)]
+                    opts = ['%s (%s)' % (o.get('label', ''), o.get('consequence')) if o.get('consequence') else
+                            str(o.get('label', '')) for o in inp.get('options') or [] if isinstance(o, dict)]
                     turns.append(('report', '選択カード: %s (選択肢: %s)' % (inp.get('question') or '', ' / '.join(opts))))
-    return turns, cards
+    return turns
 
 
 def has_bypass(text):
@@ -199,20 +222,29 @@ def judge(prompt, model, timeout):
         r = subprocess.run(argv, cwd=td, env=env, input=prompt, capture_output=True, text=True,
                            encoding='utf-8', errors='replace', timeout=timeout)
     if r.returncode != 0:
-        raise RuntimeError('exit %s: %s' % (r.returncode, (r.stderr or r.stdout or '').strip()[:200]))
-    for m in reversed(re.findall(r'\{[^{}]*\}', r.stdout, re.S)):  # 説明の文が前後にあっても、最後の JSON を読む
+        raise RuntimeError('exit %s: %s' % (r.returncode, ((r.stderr or '').strip() or (r.stdout or '').strip())[:200]))
+    # 説明の文が前後にあっても、文字列の中に波かっこがあっても、判定の JSON (最後のもの) を読む
+    dec, found = json.JSONDecoder(), None
+    for i, ch in enumerate(r.stdout):
+        if ch != '{':
+            continue
         try:
-            v = json.loads(m)
+            v, _ = dec.raw_decode(r.stdout, i)
         except Exception:  # noqa
             continue
         if isinstance(v, dict) and isinstance(v.get('decided'), bool):
-            return v
+            found = v
+    if found is not None:
+        return found
     raise ValueError('判定の出力に JSON が無い: %s' % r.stdout.strip()[:200])
 
 
 def num(cfg, key, default, lo, hi):
+    v = cfg.get(key, default)
+    if isinstance(v, bool):
+        return default
     try:
-        return max(lo, min(hi, int(cfg.get(key, default))))
+        return max(lo, min(hi, int(v)))
     except Exception:  # noqa
         return default
 
@@ -267,7 +299,7 @@ def gate(inp, whole, cfg, path, name):
     lp = lp if os.path.isabs(lp) else os.path.join(root, lp)
     sid = re.sub(r'[^A-Za-z0-9_-]', '', str(inp.get('session_id') or '') or 'nosession')
 
-    turns, cards = read_transcript(inp.get('transcript_path') or '', r'__(post_message|edit_message)$',
+    turns = read_transcript(inp.get('transcript_path') or '', r'__(post_message|edit_message)$',
                                    r'__request_decision$')
     said = [t for k, t in turns if k == 'principal']
     if said and has_bypass(said[-1]):
@@ -285,13 +317,22 @@ def gate(inp, whole, cfg, path, name):
               % (name, who, who, who, who, who, who, BYPASS), file=sys.stderr)
         return 2
 
-    fields = cfg.get('draftFields') if isinstance(cfg.get('draftFields'), list) and cfg.get('draftFields') else \
-        ['to', 'cc', 'subject', 'body']
+    fields = [f for f in cfg.get('draftFields') if isinstance(f, str) and f] \
+        if isinstance(cfg.get('draftFields'), list) else []
+    fields = fields or ['to', 'cc', 'bcc', 'subject', 'body', 'htmlBody']
     draft = {}
     for f in fields:
-        v = tin.get(f) if isinstance(f, str) else None
+        v = tin.get(f)
         if v:
             draft[f] = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+    if not [f for f in draft if f not in ('to', 'cc', 'bcc')]:
+        # 件名も本文も渡らない呼び出しは、検査する中身が無い。素通りさせずに止める
+        log(lp, sid, 'NG', name + ' no content')
+        print('[依頼者の決定の確認] %s の入力から、検査する文面(%s)を取り出せなかったため、止めました。\n'
+              '本文を別の欄で渡しているときは、設定 decisionGate.draftFields にその欄を足してください。\n'
+              '宛先だけを変えるときは、%sにその変更を伝えて指示を受けてください。'
+              % (name, ' / '.join(f for f in fields if f not in ('to', 'cc', 'bcc')), who), file=sys.stderr)
+        return 2
     limit = num(cfg, 'maxDraftChars', 30000, 1000, 100000)
     size = sum(len(v) for v in draft.values())
     if size > limit:
