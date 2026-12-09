@@ -20,7 +20,10 @@
 # 判定には、作業者が依頼者に出した報告(post_message の本文)も、時刻の順に並べて渡す。依頼者の
 # 「それで」「はい」が、どの案への返事かを読めるようにするため。報告そのものは、依頼者の決定として扱わない。
 #
-# 通す条件: 判定が decided=true。または、依頼者の最後の発言に [hook-bypass: decision-gate] だけの行がある。
+# 通す条件: 判定が decided=true。または、依頼者の最後の発言に [hook-bypass: decision-gate] だけの行がある
+# (その発言につき1回だけ。2回目からは判定に掛ける)。
+# 判定で止めた後は、依頼者が次に発言するまで、同じ宛先・同じ返信先の下書きを判定に掛けずに止める
+# (文面を少し変えて呼び直すと、判定の揺れで通ることがあるため)。この2つは、ログに残した記録で数える。
 # 判定を実行できなかったとき(呼び出しの失敗・時間切れ・読み取りの失敗)は止める。下書きは急がないので、
 # 通す側ではなく止める側に倒す (decisionGate.onJudgeError を "pass" にすると通す)。有効にした後の
 # 想定外の失敗(設定の値の誤りなど)も止める。文面が長すぎて全部を判定に渡せないときも止める。
@@ -34,10 +37,12 @@
 #                              宛先のほかに渡す中身が1つも無い呼び出しは、検査できないため止める
 #   decisionGate.choiceTools   依頼者の代わりに選択肢を選ぶツール名の正規表現。既定は __close_decision$
 #                              (chose のある呼び出しは必ず止める。chose の無い呼び出し = 取り下げ は通す)
+#                              draftTools / choiceTools は、"" か false で、その検査だけを切れる
 #   decisionGate.model         既定は sonnet
 #   decisionGate.timeoutSec    既定は 60。上限は 80 (hooks.json の timeout 90 より短くする)
 #   decisionGate.maxMessages   判定に渡す発言と報告の数(新しい順に数える)。既定は 40
 #   decisionGate.maxDraftChars 判定に渡す文面の長さの上限。超える文面は止める。既定は 30000
+#   decisionGate.maxTalkChars  判定に渡すやり取りの長さの上限(新しい順に入れ、1件は 8000 字まで)。既定は 60000
 #   decisionGate.onJudgeError  "block" (既定) / "pass"
 #   decisionGate.logPath       既定は .claude/harness-decision-gate.log (プロジェクトのルートから)
 # 試験用: HARNESS_DECISION_GATE_CMD を設定すると、claude の代わりにそのコマンドを、判定に渡す文のファイルを
@@ -90,6 +95,20 @@ def log(path, sid, verdict, detail):
                                           detail.replace('\n', ' ')[:500]))
     except Exception:  # noqa
         pass
+
+
+def log_rows(path, sid):
+    """ログから、このセッションの行を [(verdict, detail)] で返す。読めなければ空。"""
+    out = []
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            for line in f:
+                c = line.rstrip('\n').split('\t')
+                if len(c) >= 4 and c[1] == sid:
+                    out.append((c[2], c[3]))
+    except Exception:  # noqa
+        pass
+    return out
 
 
 def unescape(s):
@@ -157,7 +176,7 @@ def queued_row(row):
 
 def read_transcript(path, report_re, card_re):
     """会話の記録から、やり取り [(kind, text)] を古い順に返す。"""
-    turns, seen = [], set()
+    turns, seen, sent, failed = [], set(), {}, set()
     try:
         lines = open(path, encoding='utf-8', errors='replace').read().split('\n')
     except Exception:  # noqa
@@ -175,6 +194,13 @@ def read_transcript(path, report_re, card_re):
         if typ == 'attachment':
             row = queued_row(row)
             typ = 'user' if row else None
+        elif typ == 'user':
+            # 失敗した報告やカード(hook に止められた、エラーで届かなかった)は、依頼者に出したものに数えない
+            c = (row.get('message') or {}).get('content')
+            for b in c if isinstance(c, list) else []:
+                if isinstance(b, dict) and b.get('type') == 'tool_result' and b.get('is_error') \
+                        and b.get('tool_use_id') in sent:
+                    failed.add(sent[b['tool_use_id']])
         if typ == 'user':
             for mid, text in principal_texts(row):
                 if mid:  # 同じ発言が直接と転送の両方で届くときだけ除く。番号の無い発言は、同じ文でも別の発言
@@ -190,12 +216,14 @@ def read_transcript(path, report_re, card_re):
                 if not isinstance(inp, dict):
                     continue
                 if re.search(report_re, name) and isinstance(inp.get('text'), str):
+                    sent[b.get('id')] = len(turns)
                     turns.append(('report', inp['text']))
                 elif re.search(card_re, name):
+                    sent[b.get('id')] = len(turns)
                     opts = ['%s (%s)' % (o.get('label', ''), o.get('consequence')) if o.get('consequence') else
                             str(o.get('label', '')) for o in inp.get('options') or [] if isinstance(o, dict)]
                     turns.append(('report', '選択カード: %s (選択肢: %s)' % (inp.get('question') or '', ' / '.join(opts))))
-    return turns
+    return [t for i, t in enumerate(turns) if i not in failed]
 
 
 def has_bypass(text):
@@ -217,10 +245,18 @@ def judge(prompt, model, timeout):
                 f.write(prompt)
             argv = ['bash', '-c', cmd + ' "$0"', a]
         else:
-            argv = ['claude', '-p', '--model', model, '--max-turns', '1', '--tools', '', '--strict-mcp-config']
+            # 利用者の設定・ほかのプラグイン・hook を読み込まずに起動する (判定に関係のない文や遅れを入れない)
+            argv = ['claude', '-p', '--model', model, '--max-turns', '1', '--tools', '', '--strict-mcp-config',
+                    '--setting-sources', '']
         env = dict(os.environ, HARNESS_DECISION_GATE='1', HARNESS_REPORT_JUDGE='1')
+        t0 = time.time()
         r = subprocess.run(argv, cwd=td, env=env, input=prompt, capture_output=True, text=True,
                            encoding='utf-8', errors='replace', timeout=timeout)
+        left = timeout - (time.time() - t0)
+        if r.returncode != 0 and not cmd and left > 10:
+            # 認証を設定ファイルに置いている環境では、設定を読まないと起動できない。1回だけ、読む形でやり直す
+            r = subprocess.run(argv[:-2], cwd=td, env=env, input=prompt, capture_output=True, text=True,
+                               encoding='utf-8', errors='replace', timeout=left)
     if r.returncode != 0:
         raise RuntimeError('exit %s: %s' % (r.returncode, ((r.stderr or '').strip() or (r.stdout or '').strip())[:200]))
     # 説明の文が前後にあっても、文字列の中に波かっこがあっても、判定の JSON (最後のもの) を読む
@@ -247,6 +283,26 @@ def num(cfg, key, default, lo, hi):
         return max(lo, min(hi, int(v)))
     except Exception:  # noqa
         return default
+
+
+def pattern(cfg, key, default):
+    """ツール名の正規表現。"" か false は「その検査を切る」。文字列でない値は既定に戻す。"""
+    v = cfg.get(key, default)
+    if v is False or v == '':
+        return None
+    return v if isinstance(v, str) else default
+
+
+def build_talk(turns, n, each, total):
+    """新しい順に、1件 each 字・全体 total 字まで入れる。古い順に並べ直して返す。"""
+    out, used = [], 0
+    for k, t in reversed(turns[-n:]):
+        t = clip(t, each)
+        if out and used + len(t) > total:
+            break
+        used += len(t)
+        out.append({'who': '依頼者' if k == 'principal' else '作業者', 'text': t})
+    return out[::-1]
 
 
 def main():
@@ -281,11 +337,11 @@ def main():
 
 def gate(inp, whole, cfg, path, name):
     tin = inp.get('tool_input') if isinstance(inp.get('tool_input'), dict) else {}
-    draft_re = cfg.get('draftTools') or r'Gmail__(create_draft|update_draft)$'
-    choice_re = cfg.get('choiceTools') or r'__close_decision$'
+    draft_re = pattern(cfg, 'draftTools', r'Gmail__(create_draft|update_draft)$')
+    choice_re = pattern(cfg, 'choiceTools', r'__close_decision$')
     try:
-        is_draft = bool(re.search(draft_re, name))
-        is_choice = bool(re.search(choice_re, name)) and tin.get('chose') is not None
+        is_draft = bool(draft_re and re.search(draft_re, name))
+        is_choice = bool(choice_re and re.search(choice_re, name)) and tin.get('chose') is not None
     except (re.error, TypeError):
         print('[依頼者の決定の確認] 設定 decisionGate の正規表現が読めません。設定を直すまで、%s を通せません。' % name,
               file=sys.stderr)
@@ -302,9 +358,14 @@ def gate(inp, whole, cfg, path, name):
     turns = read_transcript(inp.get('transcript_path') or '', r'__(post_message|edit_message)$',
                                    r'__request_decision$')
     said = [t for k, t in turns if k == 'principal']
+    # n は依頼者の発言の数。ログの「n=数」と比べて、依頼者が新しく発言したかを見る
+    n_said = 'n=%d' % len(said)
+    past = log_rows(lp, sid)
     if said and has_bypass(said[-1]):
-        log(lp, sid, 'BYPASS', name)
-        return 0
+        if not any(v == 'BYPASS' and d.split(' ')[0] == n_said for v, d in past):
+            log(lp, sid, 'BYPASS', '%s %s' % (n_said, name))
+            return 0
+        # この発言のバイパスは使用済み。下の検査に進む
 
     if is_choice:
         # 依頼者あてのカードを、作業者が選択肢を指定して閉じる操作は、判定に掛けずに止める
@@ -333,6 +394,16 @@ def gate(inp, whole, cfg, path, name):
               '宛先だけを変えるときは、%sにその変更を伝えて指示を受けてください。'
               % (name, ' / '.join(f for f in fields if f not in ('to', 'cc', 'bcc')), who), file=sys.stderr)
         return 2
+    # 判定で止めた後は、依頼者が次に発言するまで、同じ宛先・同じ返信先の下書きを判定に掛けずに止める
+    key = 'key=' + re.sub(r'\s+', '', json.dumps([tin.get('to') or '', tin.get('replyToMessageId') or '',
+                                                   tin.get('draftId') or ''], ensure_ascii=False))[:120]
+    if any(v == 'NG' and d.split(' ')[:2] == [n_said, key] for v, d in past):
+        log(lp, sid, 'HELD', '%s %s %s' % (n_said, key, name))
+        print('[依頼者の決定の確認] この宛先の下書きは、%sが決めていないとして、すでに止めています。%sの次の発言まで、\n'
+              '文面を変えて呼び直しても通りません。事実と、おすすめの答え1つを、文面の案つきで%sに報告し、返事を待ってください。'
+              % (who, who, who), file=sys.stderr)
+        return 2
+
     limit = num(cfg, 'maxDraftChars', 30000, 1000, 100000)
     size = sum(len(v) for v in draft.values())
     if size > limit:
@@ -343,7 +414,7 @@ def gate(inp, whole, cfg, path, name):
         return 2
 
     n = num(cfg, 'maxMessages', 40, 1, 200)
-    talk = [{'who': '依頼者' if k == 'principal' else '作業者', 'text': clip(t, 3000)} for k, t in turns[-n:]]
+    talk = build_talk(turns, n, 8000, num(cfg, 'maxTalkChars', 60000, 8000, 300000))
     prompt = JUDGE_Q + '\n' + json.dumps({'talk': talk, 'draft': draft}, ensure_ascii=False, indent=1)
 
     try:
@@ -365,7 +436,7 @@ def gate(inp, whole, cfg, path, name):
         log(lp, sid, 'OK', name)
         return 0
     und = [str(u) for u in (v.get('undecided') or []) if u][:8] if isinstance(v.get('undecided'), list) else []
-    log(lp, sid, 'NG', name + ' ' + ' / '.join(und))
+    log(lp, sid, 'NG', '%s %s %s %s' % (n_said, key, name, ' / '.join(und)))
     print('[依頼者の決定の確認]\n'
           '%s を呼ぼうとしていますが、相手に伝える答えの中身を、%s本人の発言が決めていません。\n'
           '%sが決めていない点:\n%s\n\n'

@@ -27,8 +27,8 @@ tr="$tmp/t.jsonl"
   jq -cn '{type:"attachment",attachment:{type:"hook_success",prompt:"途中の通知 別の種類"}}'
   jq -cn '{type:"user",origin:"x",message:{content:"途中の通知 origin が文字列"}}'
 } > "$tr"
-call() { # ツール名 入力(JSON) [記録]
-  jq -cn --arg t "$1" --argjson i "$2" --arg tr "${3:-$tr}" '{session_id:"s1",tool_name:$t,tool_input:$i,transcript_path:$tr}'
+call() { # ツール名 入力(JSON) [記録] [セッション]。止めた後の保留があるため、既定では呼ぶたびに別のセッションにする
+  jq -cn --arg t "$1" --argjson i "$2" --arg tr "${3:-$tr}" --arg s "${4:-s$RANDOM$RANDOM$RANDOM}" '{session_id:$s,tool_name:$t,tool_input:$i,transcript_path:$tr}'
 }
 NO="echo '{\"decided\": false, \"undecided\": [\"受けるかどうか\"]}' #"
 YES="echo '{\"decided\": true, \"undecided\": []}' #"
@@ -90,17 +90,45 @@ eq dup_yes_twice "$(pj | jq -r '[.talk[] | select(.who=="依頼者")] | length')
 # 長さ: 長いやり取り(引数の上限 128KB を超える量)でも判定を実行できる。長すぎる文面は、判定に掛けずに止める
 trl="$tmp/tl.jsonl"
 python3 -c 'import json
-for i in range(60): print(json.dumps({"type":"user","message":{"content":"あ"*4000+str(i)}}))' > "$trl"
+for i in range(60): print(json.dumps({"type":"user","message":{"content":"あ"*9000+str(i)}}))' > "$trl"
 # 仮の判定は、標準入力の文が引数のファイルと同じで、128KB より大きく、最後の発言の頭と末尾が残っているときだけ通す
-STDIN="cat > '$tmp/stdin'; cmp -s '$tmp/stdin' \"\$0\" && [ \$(wc -c < '$tmp/stdin') -gt 131072 ] && grep -q 'あ59\"' '$tmp/stdin' && grep -q '中略' '$tmp/stdin' && echo '{\"decided\": true}' #"
+STDIN="cat > '$tmp/stdin'; cmp -s '$tmp/stdin' \"\$0\" && [ \$(wc -c < '$tmp/stdin') -gt 131072 ] && ! grep -q 'あ0\"' '$tmp/stdin' && grep -q 'あ59\"' '$tmp/stdin' && grep -q '中略' '$tmp/stdin' && echo '{\"decided\": true}' #"
 run long_talk         0 "$STDIN" "$(call mcp__Gmail__create_draft "$draft" "$trl")"
 python3 -c 'import json,sys; print(json.dumps({"session_id":"s1","tool_name":"mcp__Gmail__create_draft","tool_input":{"to":"a@example.com","body":"a"*30001},"transcript_path":sys.argv[1]}))' "$tr" > "$tmp/big.json"
 run long_draft        2 "$YES" "$(cat "$tmp/big.json")"
 errhas long_draft_message '長すぎて'
-# バイパス: 依頼者の最後の発言に、それだけの行がある
+# 止めた後の保留: 同じセッション・同じ宛先は、依頼者が次に発言するまで、判定が「決めている」と返しても止める
+run held_first        2 "$NO"  "$(call mcp__Gmail__create_draft "$draft" "$tr" hold)"
+run held_retry        2 "$YES" "$(call mcp__Gmail__create_draft '{"to":"a@example.com","body":"少し変えた文面です。"}' "$tr" hold)"
+errhas held_message 'すでに止めています'
+run held_other_to     0 "$YES" "$(call mcp__Gmail__create_draft '{"to":"b@example.com","body":"別の宛先です。"}' "$tr" hold)"
+trh="$tmp/th.jsonl"; cp "$tr" "$trh"
+jq -cn '{type:"user",origin:{kind:"human"},message:{content:"その文面で作ってください"}}' >> "$trh"
+run held_released     0 "$YES" "$(call mcp__Gmail__create_draft "$draft" "$trh" hold)"
+# 判定の故障では保留しない
+run unknown_first     2 "exit 1 #" "$(call mcp__Gmail__create_draft "$draft" "$tr" unk)"
+run unknown_retry     0 "$YES" "$(call mcp__Gmail__create_draft "$draft" "$tr" unk)"
+# 失敗した報告とカードは、依頼者に出したものに数えない
+trf="$tmp/tf.jsonl"
+{ jq -cn '{type:"user",message:{content:"メールを見て"}}'
+  jq -cn '{type:"assistant",message:{content:[{type:"tool_use",id:"r1",name:"mcp__hearthbot__post_message",input:{text:"届かなかった報告"}},{type:"tool_use",id:"r2",name:"mcp__hearthbot__post_message",input:{text:"届いた報告"}}]}}'
+  jq -cn '{type:"user",message:{content:[{type:"tool_result",tool_use_id:"r1",is_error:true,content:"hook が止めた"},{type:"tool_result",tool_use_id:"r2",content:"ok"}]}}'
+} > "$trf"
+run failed_saved      0 "$SAVE" "$(call mcp__Gmail__create_draft "$draft" "$trf")"
+eq p_failed_report "$(who '届かなかった報告')" ''
+eq p_ok_report     "$(who '届いた報告')" '作業者'
+# 検査を切る: "" か false
+echo '{"decisionGate":{"enabled":true,"choiceTools":""}}' > "$tmp/nochoice.json"
+HARNESS_CONFIG="$tmp/nochoice.json" run choice_off 0 "$NO" "$(call mcp__hearthbot__close_decision '{"message_id":"cmsg_CARD","chose":1}')"
+HARNESS_CONFIG="$tmp/nochoice.json" run choice_off_draft_on 2 "$NO" "$(call mcp__Gmail__create_draft "$draft")"
+echo '{"decisionGate":{"enabled":true,"draftTools":false}}' > "$tmp/nodraft.json"
+HARNESS_CONFIG="$tmp/nodraft.json" run draft_off 0 "$NO" "$(call mcp__Gmail__create_draft "$draft")"
+HARNESS_CONFIG="$tmp/nodraft.json" run draft_off_choice_on 2 "$YES" "$(call mcp__hearthbot__close_decision '{"message_id":"cmsg_CARD","chose":1}')"
+# バイパス: 依頼者の最後の発言に、それだけの行がある。その発言につき1回だけ効く
 tr2="$tmp/t2.jsonl"; cp "$tr" "$tr2"
 jq -cn '{type:"user",origin:{kind:"human"},message:{content:"急ぎ\n[hook-bypass: decision-gate]"}}' >> "$tr2"
-run bypass            0 "$NO"  "$(call mcp__Gmail__create_draft "$draft" "$tr2")"
+run bypass            0 "$NO"  "$(call mcp__Gmail__create_draft "$draft" "$tr2" byp)"
+run bypass_once       2 "$NO"  "$(call mcp__Gmail__create_draft "$draft" "$tr2" byp)"
 run bypass_choice     0 "$NO"  "$(call mcp__hearthbot__close_decision '{"message_id":"cmsg_CARD","chose":1}' "$tr2")"
 tr3="$tmp/t3.jsonl"; cp "$tr" "$tr3"
 jq -cn '{type:"user",origin:{kind:"human"},message:{content:"[hook-bypass: decision-gate] とは何ですか"}}' >> "$tr3"

@@ -263,7 +263,7 @@ rules に書いても読み飛ばされるため、機械で止めます。既�
 文の組み立ての判定は、1回に数秒から10秒ほど掛かり、全ての崩れを見つけるわけではありません。判定は
 `judge.logPath`(既定は `.claude/harness-report-judge.log`)に1行ずつ残ります。
 
-## 依頼者が中身を決めていない下書きと選択の停止(0.10.0、0.10.1 で修正)
+## 依頼者が中身を決めていない下書きと選択の停止(0.10.0、0.10.2 で修正)
 
 「文面は依頼者が中身を決めてから作る」という決まりは、作業者が読まなければ効かず、取りまとめ役のセッションが
 スレッドに渡す指示(「返事が要るものは下書きを作る」)で上書きされることがあります。この hook は、作業者が
@@ -305,6 +305,17 @@ rules に書いても読み飛ばされるため、機械で止めます。既�
 - 判定は1回に10秒から20秒ほど掛かります。同じ場面でも、判定が分かれることがあります。依頼者が方針だけを
   言い、細部(断る日の理由の書き方など)を言っていない文面は、止まることがあります。そのときは、作業者が
   文面の案を見せ、依頼者の同意を1回もらうと通ります。
+- 判定で止めた後は、依頼者が次に発言するまで、同じ宛先・同じ返信先の下書きを、判定に掛けずに止めます
+  (文面を少し変えて呼び直すと、判定の揺れで通ることがあるため)。`[hook-bypass: decision-gate]` は、その発言に
+  つき1回だけ効きます。どちらもログの記録で数えるため、ログに書けない環境では効きません。
+- 失敗した報告やカード(ほかの hook に止められた、エラーで届かなかった)は、依頼者に出したものに数えません。
+- やり取りは新しい順に、1件 8000 字・全体 `maxTalkChars`(既定 60000 字)まで判定に渡します。
+- 判定の Claude は、利用者の設定・ほかのプラグイン・hook を読み込まずに起動します(`--setting-sources ""`)。
+  起動に失敗したときだけ、1回、読み込む形でやり直します(認証を設定ファイルに置いている環境のため)。
+- `draftTools` / `choiceTools` を `""` か `false` にすると、その検査だけを切れます。
+- 環境変数 `HARNESS_CONFIG` が指すファイルが見えないとき(共有フォルダーの接続の遅れなど)は、ほかの hook と同じく
+  次の候補の設定に落ちます。落ちた先の設定に `decisionGate` が無ければ、この hook は動きません。プロジェクトごとに
+  設定を分ける環境では、落ちた先の設定にも `decisionGate` を書いておくと、接続の失敗で無効になりません。
 - ブラウザの操作など、`draftTools` に書いていない経路の下書きは見ません。
 - 取りまとめ役のセッションのように、設定ファイルの無い場所で動くセッションでは動きません。
 - 人に届く送信のツールは、この hook ではなく `send-gate.sh` が止めます。
@@ -417,7 +428,7 @@ Claude Code は hook の設定をセッションの起動時に読みます。�
 | `sendGate.mode` | `"block"`(既定)か `"allow"`。`"block"` は人に届く送信のツールを止め、`"allow"` は通す。書いていないときと、ほかの値のときは `"block"` として扱う |
 | `sendGate.extraTools[]` | 既定の送信のツールに足す、ツール名の正規表現。既定は空 |
 | `sendGate.draftHint` | 止めたときに示す、代わりの手段の文 |
-| `decisionGate` | 依頼者が中身を決めていない下書きと選択の停止。`enabled`(既定 `false`)、`draftTools` / `choiceTools`(ツール名の正規表現)、`draftFields`、`model`、`timeoutSec`(上限 80)、`maxMessages`、`maxDraftChars`、`onJudgeError`(`"block"` か `"pass"`)、`logPath` |
+| `decisionGate` | 依頼者が中身を決めていない下書きと選択の停止。`enabled`(既定 `false`)、`draftTools` / `choiceTools`(ツール名の正規表現)、`draftFields`、`model`、`timeoutSec`(上限 80)、`maxMessages`、`maxDraftChars`、`maxTalkChars`、`onJudgeError`(`"block"` か `"pass"`)、`logPath` |
 | `noInlinePowershell.enabled` | 既定は `false`。使う場合だけ `true` にする |
 | `noInlinePowershell.cwdMatch` | 指定すると、cwd がそのディレクトリ名を含むときだけインライン提示を検査する(案件を限る用途) |
 | `noInlinePowershell.pasteRun` | 貼り付けて実行する形の検査。`enabled`(既定 `false`)、`scriptGlobs` と `docGlobs`(リポジトリ直下からの bash のパターン)、`hint`。cwdMatch によらず、依頼者の最後の入力より後に変えたファイルと、応答の本文を見る。スクリプトは、全体が `& { }` で包まれ、`param(`・`-ExecutionPolicy … -File`・ブロックの中の空行がないこと。文書と応答は `-ExecutionPolicy … -File` がないこと。差し戻し後の再生成ではファイルを見ない |
