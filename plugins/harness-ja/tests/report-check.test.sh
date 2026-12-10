@@ -43,7 +43,10 @@ runj() { # 名前 期待 判定のコマンド 入力
   if [ "$got" = "$2" ]; then echo "OK $1"; else echo "NG $1 期待 $2 実際 $got"; ng=$((ng+1)); fi
 }
 runj j_ng_first   2 "$NGCMD" "$(post "$body")"
+runj j_ng_second  2 "$NGCMD" "$(post "$body")"
 runj j_resubmit   0 "$NGCMD" "$(post "$body")"
+BRACECMD="echo '前置き {無関係} {\"ok\": false, \"issues\": [{\"text\": \"波括弧混在\", \"type\": 1}]}' #"
+runj j_extra_brace 2 "$BRACECMD" "$(post "${body}テスト")"
 runj j_ok         0 "$OKCMD" "$(post "${body}。")"
 runj j_short      0 "$NGCMD" "$(post '承知しました。')"
 runj j_bad_json   0 "echo not-json #" "$(post "${body}!")"

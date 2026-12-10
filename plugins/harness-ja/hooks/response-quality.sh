@@ -373,7 +373,7 @@ fi
 # 「コントロールプレーン」「プレーンテキスト」にも当たるため入れない。
 if pat_on 6; then
   declare -a paraphrase=(
-    "ジャーゴン" "落とし込み" "読み替え" "メタ情報" "スコープ" "母数"
+    "ジャーゴン" "落とし込み" "読み替え" "母数"
   )
   paraphrase_hits=()
   for w in "${paraphrase[@]}"; do
