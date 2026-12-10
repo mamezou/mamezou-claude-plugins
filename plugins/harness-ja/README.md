@@ -134,8 +134,7 @@ Bash での書き換えを止めた後の Write と Edit が検査を通らな�
 
 語の表の正本は、`output-styles/concise-ja.md` の「語の選び方」の表です。hook は、表を読める形に
 した写し `hooks/data/colloquial-terms.tsv` と照らします。写しは表の1行につき1行で、
-`tests/run.sh` が、語と使う語が表と同じであることを確かめます。表と同じく、宛先と媒体で
-語を分けません。ファイルの文面にも、メールやチャットの下書きの本文にも、同じ行を当てます。
+`tests/run.sh` が、語と使う語が表と同じであることを確かめます。`colloquialTerms` を有効にした対象では、ファイルの文面にも、メールやチャットの下書きの本文にも、同じ行を当てます(独自の文体指針を使う技術ブログ等では `colloquialTerms` を有効にしないか `excludeTerms` で外します)。
 
 - 止めたときは、`1行: 足り → 十分である(否定は不足する) [表の行: 足りる]` のように、行、当たった字、使う語、表の行を示します
 - 「」と『』の中、コードブロック(``` と `~~~`)、バッククォートの中、URL は見ません
@@ -407,7 +406,7 @@ Claude Code は hook の設定をセッションの起動時に読みます。�
 | `harnessChange.token` / `excludePatterns[]` | 設定・規則ファイルの保護で使う承認の文字列(既定 `[harness-go]`)と除外パス(既定 `.claude/projects/`) |
 | `draftPrecheck.targets[]` | 送付文面の置き場(bash の case パターン)。`excludePatterns[]`、`bannedTerms[]`、`honorific` |
 | `draftPrecheck.toolRules[]` | 本文を検査する MCP のツール(`tool`、`jq` の `test()` の正規表現)と、検査する引数(`fields`、既定は `subject` と `body`)。`requiredFields` に挙げた引数がない呼び出しは止める。既定は空 |
-| `draftPrecheck.checks` | 検査項目ごとの on / off。`bannedTerms` / `internalPaths` / `extensions` / `typography` / `externalAi` / `honorific` / `longIdentifiers`(既定すべて true)。`colloquialTerms` / `dates` / `bashWrites` は既定 false で、`true` にしたプロジェクトでだけ動く |
+| `draftPrecheck.checks` | 検査項目ごとの on / off。`bannedTerms` / `internalPaths` / `extensions` / `typography` / `externalAi` / `honorific` / `longIdentifiers`(既定すべて true)。公開用の技術ブログ・記事を検査するときは `bannedTerms` を残して `internalPaths` / `extensions` / `honorific` / `longIdentifiers` を `false` にする。`colloquialTerms` / `dates` / `bashWrites` は既定 false で、`true` にしたプロジェクトでだけ動く |
 | `draftPrecheck.colloquial` | 話し言葉の語の検査(`checks.colloquialTerms`)の設定。`excludeTerms[]` は語の表から外す行の語、`extraTerms[]` は語の表に追加する語(`pattern`、`use`、`term`、`except`、`targets`) |
 | `draftPrecheck.dates` | 日付の検査(`checks.dates`)の設定。`targets[]` と `strictTargets[]` は対象のファイルの case パターン。`targets[]` は「2026年7月時点」のように、いつの値かを示す日付を通し、`strictTargets[]` は本文の日付をすべて止める。`recordHeadings` は記録の節の見出しの正規表現。表の行、コードブロック、URL、ファイル名、記録の節の日付は止めない |
 | `draftPrecheck.bashWriteDirs[]` | Bash での書き換えを止めるフォルダー(パスの一部の文字列)。`checks.bashWrites` が `true` のときに使う |

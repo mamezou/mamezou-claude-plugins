@@ -67,7 +67,7 @@ done
    - `principal`: 通知文で使う利用者の呼称
    - `cloudChange.projects[]`: クラウド変更コマンドの停止の対象。`clis`、`cwdMatch`、`runbookPattern`、`runbookHint`、`guideRef`
    - `responseQuality.patterns`: 応答の文体検査で実行するパターン番号(既定 `[3, 4, 8, 19]`)
-   - `draftPrecheck.targets[]`: 送付文面の置き場(bash の case パターン)。`bannedTerms[]` に案件の禁止語
+   - `draftPrecheck.targets[]`: 送付文面の置き場(bash の case パターン)。`bannedTerms[]` に案件の禁止語。公開用の技術ブログ・記事(`articles/*.md` 等)を匿名化検査の対象に入れる場合は、コード例やコマンド内のパス・拡張子・API 識別子が止まらないよう `checks` の `internalPaths`・`extensions`・`honorific`・`longIdentifiers` を `false` にする
    - `draftPrecheck.toolRules[]`: メールやチャットの下書きを渡す MCP のツールの本文を、送付文面の事前検査に通す対応表(既定は空)
    - `requireReading.rules[]`: 編集前に必読とする資料の対応表
    - `requireReading.toolRules[]`: 外部へ書き込む MCP のツールの前に呼んでおく、読み取りのツールの対応表(既定は空)
